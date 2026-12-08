@@ -63,6 +63,18 @@ EXTRA_VIDEO_RE = re.compile(
 MAX_ORPHAN_GROUPS = 50
 DELETE_ARM_TTL_SEC = 60.0
 NOTICE_TTL_SEC = 300.0
+SYNC_DEL_EVENTS: Set[str] = {"library.deleted", "itemdeleted", "library_deleted"}
+
+
+def is_truthy_flag(value: Any) -> bool:
+    """严格解析布尔值与字符串布尔标志，避免 `"False"` 误判为真。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
 
 PART_RE = re.compile(
     r"-(part\d+|part[a-z]|cd\d+|disc\d+|disk\d+|dvd\d+)(?=\s+-|\.)",
@@ -626,6 +638,7 @@ class TorrentRef:
     done_ts: float
     file_inodes: Set[Tuple[int, int]] = field(default_factory=set)
     inode_paths: Dict[Tuple[int, int], List[str]] = field(default_factory=dict)
+    file_paths: Set[str] = field(default_factory=set)
     file_count: int = 0
 
 
@@ -652,6 +665,270 @@ class WashCandidate:
     orphan_sidecars: List[str] = field(default_factory=list)
     torrents: List[Dict[str, Any]] = field(default_factory=list)
     min_seed_age_days: Optional[float] = None
+
+
+def match_deleted_history_entries(
+    entries: List[HistoryEntry],
+    deleted_paths: List[str],
+    library_dirs: List[str],
+) -> List[HistoryEntry]:
+    """根据媒体服务器删除事件路径精确匹配已失效的整理历史记录。"""
+    lib_norm = {os.path.normpath(lr) for lr in library_dirs}
+    valid_targets: List[str] = []
+    for raw_path in deleted_paths:
+        if not raw_path:
+            continue
+        dp = os.path.normpath(str(raw_path).replace("\\", "/"))
+        if dp in lib_norm or not any(is_under(dp, lr) for lr in library_dirs):
+            continue
+        if os.path.exists(dp):
+            # 媒体库文件或目录仍在磁盘上，拒绝触发源端删除
+            continue
+        if dp not in valid_targets:
+            valid_targets.append(dp)
+
+    if not valid_targets:
+        return []
+
+    matched: List[HistoryEntry] = []
+    seen_ids: Set[int] = set()
+    for rec in entries:
+        if rec.id in seen_ids or not rec.dest:
+            continue
+        dest_n = os.path.normpath(rec.dest)
+        if os.path.exists(dest_n):
+            continue
+        if any(dest_n == dp or is_under(dest_n, dp) for dp in valid_targets):
+            seen_ids.add(rec.id)
+            matched.append(rec)
+    return matched
+
+
+def find_recent_wash_grace_hours(
+    target: HistoryEntry,
+    all_entries: List[HistoryEntry],
+    library_dirs: List[str],
+    grace_hours: float,
+    now_ts: float,
+) -> Optional[float]:
+    """检测目标是否刚被同媒体新版本覆盖且仍处于入库缓冲期内，若是则返回剩余小时数。"""
+    if grace_hours <= 0 or not target.media_source or not target.media_id:
+        return None
+    old_part = extract_part(os.path.basename(target.dest))
+    old_var = extract_variant(os.path.basename(target.dest))
+    old_src_n = os.path.normpath(target.src)
+    old_dest_n = os.path.normpath(target.dest)
+
+    for rec in all_entries:
+        if rec.id == target.id:
+            continue
+        if (
+            rec.media_source != target.media_source
+            or str(rec.media_id) != str(target.media_id)
+            or rec.media_type != target.media_type
+            or (rec.seasons or "") != (target.seasons or "")
+            or (rec.episodes or "") != (target.episodes or "")
+        ):
+            continue
+        if os.path.normpath(rec.dest) == old_dest_n or os.path.normpath(rec.src) == old_src_n:
+            continue
+        if (rec.ts, rec.id) <= (target.ts, target.id):
+            continue
+        if not any(is_under(rec.dest, lr) for lr in library_dirs) or not os.path.isfile(rec.dest):
+            continue
+        if extract_variant(os.path.basename(rec.dest)) != old_var:
+            continue
+        act_part = extract_part(os.path.basename(rec.dest))
+        if old_part != act_part and act_part != "":
+            continue
+        age_sec = now_ts - rec.ts
+        if age_sec < grace_hours * 3600.0:
+            return max(0.0, (grace_hours * 3600.0 - age_sec) / 3600.0)
+    return None
+
+
+def plan_sync_delete_batch(
+    matched_entries: List[HistoryEntry],
+    all_entries: List[HistoryEntry],
+    lib_inodes: Set[Tuple[int, int]],
+    inode_to_torrents: Dict[Tuple[int, int], List[TorrentRef]],
+    allowed_src_dirs: List[str],
+    exclude_dirs: List[str],
+    library_dirs: List[str],
+    grace_hours: float = 24.0,
+    min_seed_days: float = 0.0,
+    respect_hr: bool = False,
+    allow_disc: bool = False,
+    now_ts: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """为一批媒体服务器删除事件生成原子安全的同步删除计划。
+
+    返回 `(items, missing_src_history_ids)`：
+    - `items`: 每项对应一个唯一源文件 inode，`action` 为 `READY` 或 `SKIP_*` / `WAIT_*`。
+    - `missing_src_history_ids`: 源文件已不存在、仅需按需清理的整理历史 ID 列表。
+    """
+    now = time.time() if now_ts is None else now_ts
+    grouped: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    missing_src_ids: List[int] = []
+
+    for rec in sorted(matched_entries, key=lambda r: r.id):
+        src_n = os.path.normpath(rec.src)
+        if not os.path.isfile(src_n):
+            if is_safe_src_path(src_n, allowed_src_dirs, exclude_dirs):
+                missing_src_ids.append(rec.id)
+            continue
+        try:
+            st = os.stat(src_n)
+        except OSError:
+            continue
+        ik = (st.st_dev, st.st_ino)
+        if ik not in grouped:
+            grouped[ik] = {
+                "ino_key": ik,
+                "entry": rec,
+                "history_ids": [rec.id],
+                "dests": [rec.dest],
+                "size": st.st_size,
+                "nlink": st.st_nlink,
+                "src": src_n,
+                "action": "READY",
+                "reason": "媒体库项目已删除，符合同步清理条件",
+            }
+        else:
+            grouped[ik]["history_ids"].append(rec.id)
+            if rec.dest not in grouped[ik]["dests"]:
+                grouped[ik]["dests"].append(rec.dest)
+
+    # 第一轮：单条目门禁检查
+    for ik, item in grouped.items():
+        rec: HistoryEntry = item["entry"]
+        src_n: str = item["src"]
+        matched_tors = inode_to_torrents.get(ik, [])
+        item["torrents_ref"] = matched_tors
+
+        if not is_safe_src_path(src_n, allowed_src_dirs, exclude_dirs):
+            item["action"] = "SKIP_PROTECTED"
+            item["reason"] = "源文件位于排除目录或白名单外，已跳过"
+        elif ik in lib_inodes:
+            item["action"] = "SKIP_IN_LIBRARY"
+            item["reason"] = "同一 inode 仍在媒体库其他路径活跃，已保留"
+        elif (not allow_disc) and contains_disc_structure(src_n):
+            item["action"] = "SKIP_DISC"
+            item["reason"] = "检测到原盘目录结构（BDMV/VIDEO_TS），默认跳过"
+        elif any(
+            not is_safe_src_path(tr.local_save_path, allowed_src_dirs, exclude_dirs)
+            for tr in matched_tors
+        ):
+            item["action"] = "SKIP_PROTECTED"
+            item["reason"] = "存在位于排除或白名单外目录的关联种子，已跳过"
+        else:
+            rem_h = find_recent_wash_grace_hours(rec, all_entries, library_dirs, grace_hours, now)
+            if rem_h is not None:
+                item["action"] = "WAIT_GRACE"
+                item["reason"] = f"检测到近期洗版新版本（缓冲剩余 {rem_h:.1f} 小时），交由定时洗版接管"
+            elif respect_hr and min_seed_days > 0 and matched_tors:
+                ages = [
+                    max(0.0, (now - max(tr.added_ts, tr.done_ts)) / 86400.0)
+                    for tr in matched_tors
+                    if max(tr.added_ts, tr.done_ts) > 0
+                ]
+                if ages and min(ages) < min_seed_days:
+                    item["action"] = "WAIT_HR"
+                    item["reason"] = f"H&R 保种冷却未满（最短 {min(ages):.1f} 天 < {min_seed_days:g} 天）"
+
+    # 第二轮：不动点迭代检查合集/多集大包完整性
+    ready_inodes: Set[Tuple[int, int]] = {ik for ik, it in grouped.items() if it["action"] == "READY"}
+    changed = True
+    while changed:
+        changed = False
+        for ik in list(ready_inodes):
+            item = grouped[ik]
+            pack_hits: List[str] = []
+            for tr in item["torrents_ref"]:
+                other_active = (tr.file_inodes - ready_inodes) & lib_inodes
+                if other_active:
+                    pack_hits.append(f"{tr.downloader}:{tr.tid}({len(other_active)} 活跃)")
+            if pack_hits:
+                item["action"] = "SKIP_PACK"
+                item["reason"] = f"属于多文件/合集做种包，仍有其他文件在库中：{', '.join(pack_hits[:3])}"
+                ready_inodes.remove(ik)
+                changed = True
+
+    items: List[Dict[str, Any]] = []
+    for ik, item in grouped.items():
+        rec = item["entry"]
+        orphans: List[str] = []
+        for d in item["dests"]:
+            for sp in find_orphan_library_sidecars(d, library_dirs):
+                if sp not in orphans:
+                    orphans.append(sp)
+        tor_dicts: List[Dict[str, Any]] = []
+        for tr in item["torrents_ref"]:
+            mpaths = [
+                fp for fp in tr.inode_paths.get(ik, [])
+                if is_safe_src_path(fp, allowed_src_dirs, exclude_dirs)
+            ]
+            tor_dicts.append({
+                "downloader": tr.downloader,
+                "dl_type": tr.dl_type,
+                "tid": tr.tid,
+                "hash": tr.infohash[:12],
+                "name": tr.name,
+                "matching_paths": sorted(set(mpaths)),
+            })
+        items.append({
+            "history_ids": item["history_ids"],
+            "title": rec.title,
+            "media_type": rec.media_type,
+            "seasons": rec.seasons,
+            "episodes": rec.episodes,
+            "old_src": item["src"],
+            "old_dest": rec.dest,
+            "size": item["size"],
+            "action": item["action"],
+            "reason": item["reason"],
+            "orphan_sidecars": orphans,
+            "torrents": tor_dicts,
+        })
+
+    items.sort(key=lambda x: (x["action"] != "READY", x["title"], x["seasons"], x["episodes"]))
+    return items, missing_src_ids
+
+
+def find_orphan_torrents_for_deleted_src(
+    deleted_src: str,
+    all_torrents: List[TorrentRef],
+    lib_inodes: Set[Tuple[int, int]],
+    allowed_src_dirs: List[str],
+    exclude_dirs: List[str],
+) -> Tuple[List[TorrentRef], List[str]]:
+    """源文件已被宿主删除后，按规范化路径找出可安全移除的全部关联种子（含手动辅种）。"""
+    target_n = os.path.normpath(deleted_src)
+    if not is_safe_src_path(target_n, allowed_src_dirs, exclude_dirs):
+        return [], ["目标路径位于排除目录或白名单外"]
+
+    removable: List[TorrentRef] = []
+    skipped: List[str] = []
+    for tr in all_torrents:
+        if target_n not in tr.file_paths:
+            continue
+        if not is_safe_src_path(tr.local_save_path, allowed_src_dirs, exclude_dirs):
+            skipped.append(f"{tr.downloader}:{tr.tid}（位于受保护目录）")
+            continue
+        if tr.file_inodes & lib_inodes:
+            skipped.append(f"{tr.downloader}:{tr.tid}（仍有文件在媒体库活跃）")
+            continue
+        other_videos_exist = any(
+            fp != target_n
+            and os.path.splitext(fp)[1].lower() in VIDEO_EXTS
+            and os.path.isfile(fp)
+            for fp in tr.file_paths
+        )
+        if other_videos_exist:
+            skipped.append(f"{tr.downloader}:{tr.tid}（同包尚有其他未删除视频文件）")
+            continue
+        removable.append(tr)
+    return removable, skipped
 
 
 def discover_candidates(
@@ -942,9 +1219,9 @@ class AutoWash(_PluginBase):
     """基于 inode 精确匹配旧版源文件与全量辅种的洗版自动清理插件。"""
 
     plugin_name = "洗版自动清理"
-    plugin_desc = "基于 inode 精确匹配旧版源文件与 qB/TR 全部辅种，自动清理已替换旧版并提供只读未做种文件审计。"
+    plugin_desc = "基于 inode 的全辅种媒体清理工具：自动洗版清理、整包未做种审计与手动删包、Emby/历史记录删除联动。"
     plugin_icon = "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "lonelyman0108"
     author_url = "https://github.com/lonelyman0108"
     plugin_config_prefix = "autowash_"
@@ -954,6 +1231,7 @@ class AutoWash(_PluginBase):
     def __init__(self) -> None:
         super().__init__()
         self._enabled: bool = False
+        self._wash_enabled: bool = True
         self._dry_run: bool = True
         self._onlyonce: bool = False
         self._notify: bool = True
@@ -966,6 +1244,7 @@ class AutoWash(_PluginBase):
         self._exclude_dirs: str = ""
         self._library_dirs: str = ""
         self._path_mappings: str = ""
+        self._mediaserver_path_mappings: str = ""
         self._grace_hours: float = 24.0
         self._min_seed_days: float = 0.0
         self._max_groups: int = 0
@@ -974,9 +1253,16 @@ class AutoWash(_PluginBase):
         self._clean_history: bool = False
         self._orphan_audit: bool = True
         self._orphan_min_size_mb: float = 50.0
+        self._webhook_sync_del: bool = False
+        self._webhook_delay: int = 10
+        self._webhook_clean_history: bool = True
+        self._webhook_respect_hr: bool = False
+        self._history_del_sync: bool = False
 
         self._scheduler: Optional[BackgroundScheduler] = None
         self._debounce_timer: Optional[threading.Timer] = None
+        self._sync_del_timer: Optional[threading.Timer] = None
+        self._sync_del_buffer: List[str] = []
         self._lock = threading.Lock()
         self._timer_lock = threading.Lock()
 
@@ -987,6 +1273,7 @@ class AutoWash(_PluginBase):
             return
 
         self._enabled = bool(config.get("enabled", False))
+        self._wash_enabled = bool(config.get("wash_enabled", True))
         self._dry_run = bool(config.get("dry_run", True))
         self._onlyonce = bool(config.get("onlyonce", False))
         self._notify = bool(config.get("notify", True))
@@ -999,6 +1286,7 @@ class AutoWash(_PluginBase):
         self._exclude_dirs = str(config.get("exclude_dirs") or "")
         self._library_dirs = str(config.get("library_dirs") or "")
         self._path_mappings = str(config.get("path_mappings") or "")
+        self._mediaserver_path_mappings = str(config.get("mediaserver_path_mappings") or "")
         self._grace_hours = max(0.0, self._parse_float(config.get("grace_hours"), 24.0))
         self._min_seed_days = max(0.0, self._parse_float(config.get("min_seed_days"), 0.0))
         self._max_groups = max(0, self._parse_int(config.get("max_groups"), 0))
@@ -1007,6 +1295,11 @@ class AutoWash(_PluginBase):
         self._clean_history = bool(config.get("clean_history", False))
         self._orphan_audit = bool(config.get("orphan_audit", True))
         self._orphan_min_size_mb = max(0.0, self._parse_float(config.get("orphan_min_size_mb"), 50.0))
+        self._webhook_sync_del = bool(config.get("webhook_sync_del", False))
+        self._webhook_delay = max(3, self._parse_int(config.get("webhook_delay"), 10))
+        self._webhook_clean_history = bool(config.get("webhook_clean_history", True))
+        self._webhook_respect_hr = bool(config.get("webhook_respect_hr", False))
+        self._history_del_sync = bool(config.get("history_del_sync", False))
 
         if self._onlyonce:
             self._onlyonce = False
@@ -1270,6 +1563,10 @@ class AutoWash(_PluginBase):
             if self._debounce_timer is not None:
                 self._debounce_timer.cancel()
                 self._debounce_timer = None
+            if self._sync_del_timer is not None:
+                self._sync_del_timer.cancel()
+                self._sync_del_timer = None
+            self._sync_del_buffer.clear()
         if self._scheduler is not None:
             try:
                 self._scheduler.remove_all_jobs()
@@ -1282,7 +1579,7 @@ class AutoWash(_PluginBase):
     @eventmanager.register(EventType.TransferComplete)
     def on_transfer_complete(self, event: Event) -> None:
         """监听整理完成事件，防抖后触发一次扫描。"""
-        if not self._enabled or not self._event_trigger:
+        if not self._enabled or not self._wash_enabled or not self._event_trigger:
             return
         with self._timer_lock:
             if self._debounce_timer is not None:
@@ -1291,6 +1588,335 @@ class AutoWash(_PluginBase):
             timer.daemon = True
             timer.start()
             self._debounce_timer = timer
+
+    @eventmanager.register(EventType.WebhookMessage)
+    def on_webhook_message(self, event: Event) -> None:
+        """监听 Emby/Jellyfin 删除 Webhook，经批量防抖后按 inode 联动清理全量辅种与源文件。"""
+        if not self._enabled or not self._webhook_sync_del or not event:
+            return
+        event_data = getattr(event, "event_data", None)
+        if not event_data:
+            return
+        evt_name = str(
+            event_data.get("event", "") if isinstance(event_data, dict) else getattr(event_data, "event", "")
+        ).strip().lower()
+        if evt_name not in SYNC_DEL_EVENTS:
+            return
+
+        # 跳过媒体服务器虚拟条目（如缺失集占位）
+        is_virtual = (
+            event_data.get("item_isvirtual")
+            if isinstance(event_data, dict)
+            else getattr(event_data, "item_isvirtual", False)
+        )
+        if is_truthy_flag(is_virtual):
+            logger.debug("AutoWash：忽略虚拟媒体删除事件")
+            return
+
+        raw_path = (
+            event_data.get("item_path")
+            if isinstance(event_data, dict)
+            else getattr(event_data, "item_path", "")
+        ) or ""
+        raw_path = str(raw_path).replace("\\", "/").strip()
+        if not raw_path:
+            logger.warning("AutoWash：收到 %s 事件但缺少 item_path，已安全忽略", evt_name)
+            return
+
+        ms_maps = parse_path_mappings(self._mediaserver_path_mappings)
+        mapped = apply_path_mapping(raw_path, ms_maps)
+        exclude_dirs = parse_lines(self._exclude_dirs)
+        library_dirs = parse_lines(self._library_dirs)
+        if any(is_under(mapped, ex) for ex in exclude_dirs):
+            logger.info("AutoWash：删除路径命中排除目录，已忽略：%s", mapped)
+            return
+        if not any(is_under(mapped, lr) for lr in library_dirs):
+            logger.debug("AutoWash：删除路径不在媒体库范围内，已忽略：%s", mapped)
+            return
+
+        logger.info("AutoWash：已接收媒体删除事件（%s），加入 %ds 批量防抖队列：%s", evt_name, self._webhook_delay, mapped)
+        with self._timer_lock:
+            if mapped not in self._sync_del_buffer:
+                self._sync_del_buffer.append(mapped)
+            if self._sync_del_timer is not None:
+                self._sync_del_timer.cancel()
+            timer = threading.Timer(float(self._webhook_delay), self._flush_sync_delete)
+            timer.daemon = True
+            timer.start()
+            self._sync_del_timer = timer
+
+    def _flush_sync_delete(self) -> None:
+        """执行批量缓冲的媒体服务器同步删除队列。"""
+        with self._timer_lock:
+            paths = list(self._sync_del_buffer)
+            self._sync_del_buffer.clear()
+            self._sync_del_timer = None
+        if not paths:
+            return
+        with self._lock:
+            self._execute_sync_delete(paths)
+
+    def _execute_sync_delete(self, deleted_paths: List[str]) -> None:
+        allowed_src_dirs = parse_lines(self._allowed_src_dirs)
+        exclude_dirs = parse_lines(self._exclude_dirs)
+        library_dirs = parse_lines(self._library_dirs)
+        mappings = parse_path_mappings(self._path_mappings)
+        if not allowed_src_dirs or not library_dirs:
+            logger.warning("AutoWash：未配置源目录白名单或媒体库目录，跳过同步删除")
+            return
+
+        all_entries = self._load_history_entries()
+        matched = match_deleted_history_entries(all_entries, deleted_paths, library_dirs)
+        if not matched:
+            logger.info("AutoWash：同步删除未匹配到已失效的整理记录（可能文件仍存在或未通过本实例整理）：%s", deleted_paths[:3])
+            return
+
+        try:
+            instances, all_torrents = self._collect_downloaders(mappings)
+        except Exception as err:
+            msg = f"同步删除中止——下载器不可用，为避免漏删辅种已保留源文件：{err}"
+            logger.error("AutoWash：%s", msg)
+            self._set_notice("error", msg)
+            if self._notify:
+                self.post_message(mtype=NotificationType.Plugin, title="【媒体同步删除】执行中止", text=msg)
+            return
+
+        inode_to_torrents: Dict[Tuple[int, int], List[TorrentRef]] = defaultdict(list)
+        for tr in all_torrents:
+            for ik in tr.file_inodes:
+                inode_to_torrents[ik].append(tr)
+
+        lib_inodes = scan_library_inodes(library_dirs)
+        items, missing_src_ids = plan_sync_delete_batch(
+            matched_entries=matched,
+            all_entries=all_entries,
+            lib_inodes=lib_inodes,
+            inode_to_torrents=inode_to_torrents,
+            allowed_src_dirs=allowed_src_dirs,
+            exclude_dirs=exclude_dirs,
+            library_dirs=library_dirs,
+            grace_hours=self._grace_hours if self._wash_enabled else 0.0,
+            min_seed_days=self._min_seed_days,
+            respect_hr=self._webhook_respect_hr,
+            allow_disc=self._allow_disc,
+        )
+
+        ready_items = [it for it in items if it["action"] == "READY"]
+        skipped_items = [it for it in items if it["action"] != "READY"]
+        ts_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        if self._dry_run:
+            total_b = sum(it["size"] for it in ready_items)
+            uniq_t = len({(t["downloader"], t["tid"]) for it in ready_items for t in it["torrents"]})
+            lines = [
+                f"• [预览待删] {it['title']}{' ' + it['seasons'] + it['episodes'] if (it['seasons'] or it['episodes']) else ''} · {fmt_size(it['size'])} · {len(it['torrents'])} 个种子"
+                for it in ready_items[:10]
+            ] + [
+                f"• [{it['action']}] {it['title']}：{it['reason']}"
+                for it in skipped_items[:8]
+            ]
+            logger.info("AutoWash：[干跑] 同步删除预览 | 待删=%d (%s, %d 种) | 跳过=%d", len(ready_items), fmt_size(total_b), uniq_t, len(skipped_items))
+            if self._notify and (ready_items or skipped_items):
+                self.post_message(
+                    mtype=NotificationType.Plugin,
+                    title=f"【媒体同步删除预览】待删 {len(ready_items)} 项（{fmt_size(total_b)} / {uniq_t} 种）",
+                    text="\n".join(lines) or "当前无可删条目。",
+                )
+            return
+
+        planned_keys = {(t["downloader"], t["tid"]) for it in ready_items for t in it["torrents"]}
+        remaining_inodes: Set[Tuple[int, int]] = set()
+        for tr in all_torrents:
+            if (tr.downloader, tr.tid) not in planned_keys:
+                remaining_inodes.update(tr.file_inodes)
+
+        hist_oper = TransferHistoryOper() if self._webhook_clean_history else None
+        removed_tor_keys: Set[Tuple[str, str]] = set()
+        applied: List[Dict[str, Any]] = []
+        freed_bytes = 0
+
+        for it in ready_items:
+            per_dl_new: Dict[str, List[Any]] = defaultdict(list)
+            for t in it["torrents"]:
+                key = (t["downloader"], t["tid"])
+                if key in removed_tor_keys:
+                    continue
+                dl_type, _ = instances[t["downloader"]]
+                per_dl_new[t["downloader"]].append(int(t["tid"]) if dl_type == "transmission" else t["tid"])
+
+            tor_ok = True
+            newly_removed = 0
+            for dl_name, ids in per_dl_new.items():
+                _, inst = instances[dl_name]
+                try:
+                    ok = inst.delete_torrents(delete_file=False, ids=ids)
+                    if ok is False:
+                        raise RuntimeError("delete_torrents 返回 False")
+                    for tid_v in ids:
+                        removed_tor_keys.add((dl_name, str(tid_v)))
+                    newly_removed += len(ids)
+                except Exception as err:
+                    logger.error("AutoWash：同步删除移除 %s 种子失败 (%s)，保留源文件：%s", dl_name, it["title"], err)
+                    tor_ok = False
+                    break
+            if not tor_ok:
+                skipped_items.append({**it, "action": "ERROR", "reason": "移除下载器种子失败，已保留源文件"})
+                continue
+
+            fake_cand = WashCandidate(
+                history_id=it["history_ids"][0],
+                title=it["title"],
+                media_type=it["media_type"],
+                media_key="",
+                seasons=it["seasons"],
+                episodes=it["episodes"],
+                old_src=it["old_src"],
+                old_dest=it["old_dest"],
+                old_date="",
+                old_size=it["size"],
+                old_nlink=1,
+                new_history_id=0,
+                new_dest="",
+                new_date="",
+                action="READY",
+                reason="",
+                orphan_sidecars=it["orphan_sidecars"],
+                torrents=it["torrents"],
+            )
+            rm_files = delete_candidate_files(
+                cand=fake_cand,
+                allowed_src_dirs=allowed_src_dirs,
+                exclude_dirs=exclude_dirs,
+                library_dirs=library_dirs,
+                remaining_torrent_inodes=remaining_inodes,
+                clean_library_sidecars=self._clean_library_sidecars,
+            )
+            if hist_oper is not None:
+                for hid in it["history_ids"]:
+                    try:
+                        hist_oper.delete(hid)
+                    except Exception as err:
+                        logger.warning("AutoWash：删除整理记录 %d 失败：%s", hid, err)
+
+            freed_bytes += it["size"]
+            applied.append({
+                "time": ts_str,
+                "history_id": it["history_ids"][0],
+                "title": f"[同步删除] {it['title']}",
+                "seasons": it["seasons"],
+                "episodes": it["episodes"],
+                "size": it["size"],
+                "old_src": it["old_src"],
+                "removed_torrents": newly_removed,
+                "removed_files_count": len(rm_files),
+            })
+
+        # 清理源文件早已不存在的失效整理记录
+        cleaned_stale_his = 0
+        if hist_oper is not None and missing_src_ids:
+            for hid in missing_src_ids:
+                try:
+                    hist_oper.delete(hid)
+                    cleaned_stale_his += 1
+                except Exception:
+                    continue
+
+        if applied:
+            prev_hist = self.get_data("history") or []
+            self.save_data("history", (applied + prev_hist)[:MAX_HISTORY_RECORDS])
+            prev_stats = self.get_data("stats") or {}
+            self.save_data("stats", {
+                "total_files": int(prev_stats.get("total_files", 0)) + len(applied),
+                "total_bytes": int(prev_stats.get("total_bytes", 0)) + freed_bytes,
+                "total_torrents": int(prev_stats.get("total_torrents", 0)) + len(removed_tor_keys),
+            })
+            self._set_notice(
+                "success",
+                f"媒体同步删除完成：已清理 {len(applied)} 项（{fmt_size(freed_bytes)} / {len(removed_tor_keys)} 个种子）。",
+            )
+
+        logger.info(
+            "AutoWash：同步删除完成 | 已删=%d (%s, %d 唯一种子) | 跳过=%d | 失效历史=%d",
+            len(applied), fmt_size(freed_bytes), len(removed_tor_keys), len(skipped_items), cleaned_stale_his,
+        )
+        if self._notify and (applied or skipped_items):
+            if applied:
+                title = f"【媒体同步删除】已清理 {len(applied)} 项（{fmt_size(freed_bytes)} / {len(removed_tor_keys)} 种）"
+            else:
+                title = f"【媒体同步删除】已跳过 {len(skipped_items)} 项（保护保留）"
+            lines = [
+                f"• {r['title']}{' ' + r['seasons'] + r['episodes'] if (r['seasons'] or r['episodes']) else ''} · {fmt_size(r['size'])}"
+                for r in applied[:10]
+            ]
+            if len(applied) > 10:
+                lines.append(f"... 共清理 {len(applied)} 项")
+            for sk in skipped_items[:6]:
+                ep = f" {sk['seasons']}{sk['episodes']}" if (sk["seasons"] or sk["episodes"]) else ""
+                lines.append(f"• [保留] {sk['title']}{ep}：{sk['reason']}")
+            self.post_message(mtype=NotificationType.Plugin, title=title, text="\n".join(lines))
+
+    @eventmanager.register(EventType.DownloadFileDeleted)
+    def on_download_file_deleted(self, event: Event) -> None:
+        """监听 MoviePilot 历史记录删除源文件事件，按路径联动移除所有已空关联种子。"""
+        if not self._enabled or not self._history_del_sync or not event:
+            return
+        event_data = getattr(event, "event_data", None)
+        if not isinstance(event_data, dict):
+            return
+        src = str(event_data.get("src") or "").strip()
+        if not src:
+            return
+        allowed_src_dirs = parse_lines(self._allowed_src_dirs)
+        exclude_dirs = parse_lines(self._exclude_dirs)
+        library_dirs = parse_lines(self._library_dirs)
+        if not is_safe_src_path(src, allowed_src_dirs, exclude_dirs):
+            return
+
+        with self._lock:
+            try:
+                instances, all_torrents = self._collect_downloaders(parse_path_mappings(self._path_mappings))
+            except Exception as err:
+                logger.error("AutoWash：历史删源联动中止，下载器不可用：%s", err)
+                return
+            lib_inodes = scan_library_inodes(library_dirs)
+            removable, skipped = find_orphan_torrents_for_deleted_src(
+                deleted_src=src,
+                all_torrents=all_torrents,
+                lib_inodes=lib_inodes,
+                allowed_src_dirs=allowed_src_dirs,
+                exclude_dirs=exclude_dirs,
+            )
+            if not removable:
+                if skipped:
+                    logger.info("AutoWash：历史删源联动跳过种子 %s：%s", os.path.basename(src), "; ".join(skipped[:3]))
+                return
+            if self._dry_run:
+                logger.info("AutoWash：[干跑] 历史删源联动拟移除 %d 个种子 (%s)", len(removable), os.path.basename(src))
+                return
+
+            by_dl: Dict[str, List[Any]] = defaultdict(list)
+            for tr in removable:
+                by_dl[tr.downloader].append(int(tr.tid) if tr.dl_type == "transmission" else tr.tid)
+            removed_cnt = 0
+            for dl_name, ids in by_dl.items():
+                _, inst = instances[dl_name]
+                try:
+                    ok = inst.delete_torrents(delete_file=False, ids=ids)
+                    if ok is not False:
+                        removed_cnt += len(ids)
+                except Exception as err:
+                    logger.error("AutoWash：历史删源移除 %s 种子失败：%s", dl_name, err)
+            if removed_cnt:
+                prev_stats = self.get_data("stats") or {}
+                self.save_data("stats", {
+                    "total_files": int(prev_stats.get("total_files", 0)),
+                    "total_bytes": int(prev_stats.get("total_bytes", 0)),
+                    "total_torrents": int(prev_stats.get("total_torrents", 0)) + removed_cnt,
+                })
+                msg = f"历史删源联动：已移除 {removed_cnt} 个关联种子（{os.path.basename(src)}）。"
+                logger.info("AutoWash：%s", msg)
+                if self._notify:
+                    self.post_message(mtype=NotificationType.Plugin, title="【洗版自动清理】联动删种完成", text=msg)
 
     def _list_downloader_options(self) -> List[Dict[str, str]]:
         options: List[Dict[str, str]] = []
@@ -1606,11 +2232,137 @@ class AutoWash(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
+                                "props": {"cols": 12, "md": 3},
                                 "content": [
                                     {
                                         "component": "VSwitch",
-                                        "props": {"model": "orphan_audit", "label": "启用未做种文件审计（只读）"},
+                                        "props": {"model": "wash_enabled", "label": "启用洗版旧版清理"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "orphan_audit", "label": "启用整包未做种审计"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "orphan_min_size_mb",
+                                            "label": "审计最小资源包体积 (MB)",
+                                            "type": "number",
+                                            "placeholder": "50",
+                                            "hint": "按整包体积过滤，0 表示不限",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "notify_empty", "label": "无候选项时发送通知"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VAlert",
+                                        "props": {
+                                            "type": "warning",
+                                            "variant": "tonal",
+                                            "density": "compact",
+                                            "text": (
+                                                "同步删除联动：在 Emby/Jellyfin 配置 Webhook（"
+                                                "http://<MoviePilot地址>:3002/api/v1/webhook?token=<API_TOKEN>&source=emby"
+                                                "）并勾选项目删除事件（library.deleted）后，删除媒体时将按 inode 联动移除"
+                                                "整理记录、源文件及 qB/TR 全部关联辅种；合集/季包若尚有其他活跃文件将自动保留。"
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "webhook_sync_del", "label": "Emby/Jellyfin 删除联动"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "history_del_sync", "label": "历史删源联动删种"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "webhook_clean_history", "label": "联动清除整理记录"},
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {"model": "webhook_respect_hr", "label": "删片遵循 H&R 天数"},
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "mediaserver_path_mappings",
+                                            "label": "媒体服务器路径映射（可选，每行 媒体服务器路径:容器路径）",
+                                            "rows": 2,
+                                            "placeholder": "/media:/downloads/media",
+                                        },
                                     }
                                 ],
                             },
@@ -1621,22 +2373,12 @@ class AutoWash(_PluginBase):
                                     {
                                         "component": "VTextField",
                                         "props": {
-                                            "model": "orphan_min_size_mb",
-                                            "label": "审计最小资源包体积 (MB)",
+                                            "model": "webhook_delay",
+                                            "label": "删除事件批量防抖（秒）",
                                             "type": "number",
-                                            "placeholder": "50",
-                                            "hint": "按整包体积过滤，忽略低于该阈值的目录；0 表示不限",
+                                            "placeholder": "10",
+                                            "hint": "合并整季删除的连续事件，避免误判残余",
                                         },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {"model": "notify_empty", "label": "无候选项时发送通知"},
                                     }
                                 ],
                             },
@@ -1647,6 +2389,7 @@ class AutoWash(_PluginBase):
         ]
         defaults = {
             "enabled": False,
+            "wash_enabled": True,
             "dry_run": True,
             "onlyonce": False,
             "notify": True,
@@ -1659,6 +2402,7 @@ class AutoWash(_PluginBase):
             "exclude_dirs": "",
             "library_dirs": "",
             "path_mappings": "",
+            "mediaserver_path_mappings": "",
             "grace_hours": 24,
             "min_seed_days": 0,
             "max_groups": 0,
@@ -1667,6 +2411,11 @@ class AutoWash(_PluginBase):
             "clean_history": False,
             "orphan_audit": True,
             "orphan_min_size_mb": 50,
+            "webhook_sync_del": False,
+            "webhook_delay": 10,
+            "webhook_clean_history": True,
+            "webhook_respect_hr": False,
+            "history_del_sync": False,
         }
         return form, defaults
 
@@ -1783,6 +2532,15 @@ class AutoWash(_PluginBase):
                                                         "props": {"size": "x-small", "color": mode_color, "variant": "flat", "class": "text-no-wrap"},
                                                         "text": mode_label,
                                                     },
+                                                    *(
+                                                        [{
+                                                            "component": "VChip",
+                                                            "props": {"size": "x-small", "color": "info", "variant": "tonal", "class": "text-no-wrap"},
+                                                            "text": "同步删除联动已启用",
+                                                        }]
+                                                        if (self._webhook_sync_del or self._history_del_sync)
+                                                        else []
+                                                    ),
                                                     {
                                                         "component": "span",
                                                         "props": {"class": "text-body-2 text-medium-emphasis"},
@@ -2433,6 +3191,7 @@ class AutoWash(_PluginBase):
             local_dd = apply_path_mapping(save_path, mappings)
             inodes: Set[Tuple[int, int]] = set()
             inode_paths: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+            file_paths: Set[str] = set()
 
             if raw_files is None:
                 fetched = instance.get_files(tid=tid)
@@ -2445,7 +3204,8 @@ class AutoWash(_PluginBase):
             for rel in file_names:
                 if not rel:
                     continue
-                fp = os.path.join(local_dd, rel)
+                fp = os.path.normpath(os.path.join(local_dd, rel))
+                file_paths.add(fp)
                 try:
                     st = os.stat(fp)
                     ik = (st.st_dev, st.st_ino)
@@ -2467,6 +3227,7 @@ class AutoWash(_PluginBase):
                 done_ts=done_ts,
                 file_inodes=inodes,
                 inode_paths=dict(inode_paths),
+                file_paths=file_paths,
                 file_count=len(file_names),
             ))
         return refs
@@ -2494,11 +3255,13 @@ class AutoWash(_PluginBase):
                 raise RuntimeError(f"qBittorrent ({dl_name}) 读取种子 {h[:10]} 文件清单失败")
             inodes: Set[Tuple[int, int]] = set()
             inode_paths: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+            file_paths: Set[str] = set()
             for f in files:
                 rel = str(f.get("name") or "") if isinstance(f, dict) else str(getattr(f, "name", "") or "")
                 if not rel:
                     continue
-                fp = os.path.join(local_sp, rel)
+                fp = os.path.normpath(os.path.join(local_sp, rel))
+                file_paths.add(fp)
                 try:
                     st = os.stat(fp)
                     ik = (st.st_dev, st.st_ino)
@@ -2520,6 +3283,7 @@ class AutoWash(_PluginBase):
                 done_ts=to_timestamp(t.get("completion_on")),
                 file_inodes=inodes,
                 inode_paths=dict(inode_paths),
+                file_paths=file_paths,
                 file_count=len(files),
             ))
         return refs
@@ -2605,18 +3369,20 @@ class AutoWash(_PluginBase):
                 inode_to_torrents[ik].append(tr)
 
         lib_inodes = scan_library_inodes(library_dirs)
-        entries = self._load_history_entries()
-        cands = discover_candidates(
-            entries=entries,
-            lib_inodes=lib_inodes,
-            inode_to_torrents=inode_to_torrents,
-            allowed_src_dirs=allowed_src_dirs,
-            exclude_dirs=exclude_dirs,
-            library_dirs=library_dirs,
-            grace_hours=self._grace_hours,
-            min_seed_days=self._min_seed_days,
-            allow_disc=self._allow_disc,
-        )
+        cands: List[WashCandidate] = []
+        if self._wash_enabled:
+            entries = self._load_history_entries()
+            cands = discover_candidates(
+                entries=entries,
+                lib_inodes=lib_inodes,
+                inode_to_torrents=inode_to_torrents,
+                allowed_src_dirs=allowed_src_dirs,
+                exclude_dirs=exclude_dirs,
+                library_dirs=library_dirs,
+                grace_hours=self._grace_hours,
+                min_seed_days=self._min_seed_days,
+                allow_disc=self._allow_disc,
+            )
 
         by_action: Dict[str, List[WashCandidate]] = defaultdict(list)
         for c in cands:

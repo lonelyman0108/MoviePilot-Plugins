@@ -95,6 +95,8 @@ def _install_mp_stubs() -> None:
 
     class _EventType:
         TransferComplete = "transfer.complete"
+        WebhookMessage = "webhook.message"
+        DownloadFileDeleted = "downloadfile.deleted"
 
     class _NotificationType:
         Plugin = "Plugin"
@@ -219,6 +221,7 @@ class TestAutoWashCore(unittest.TestCase):
             done_ts=added,
             file_inodes=inodes,
             inode_paths=ino_paths,
+            file_paths={os.path.normpath(fp) for fp in files},
             file_count=len(files),
         )
 
@@ -505,6 +508,96 @@ class TestAutoWashCore(unittest.TestCase):
         self.assertEqual(freed, 500 + len(b"sub-content"))
         self.assertFalse(os.path.exists(p_res))
         self.assertTrue(os.path.isfile(lib_ass))
+
+    def test_sync_delete_single_movie_pack_and_wash_grace(self) -> None:
+        self.assertFalse(aw.is_truthy_flag("False"))
+        self.assertFalse(aw.is_truthy_flag("0"))
+        self.assertTrue(aw.is_truthy_flag("true"))
+
+        # 1. Single movie deleted in Emby (library file already removed) -> READY with 2 cross-seeds
+        m_src = self._touch(os.path.join(self.movie, "DoneMov", "done.mkv"), b"m" * 1000)
+        m_dest = os.path.join(self.lib, "movie", "Done (2024)", "Done (2024) - 1080p.mkv")
+        t1 = self._make_tor("501", self.movie, [m_src], age_days=2)
+        t2 = self._make_tor("502", self.movie, [m_src], age_days=10)
+        e_mov = aw.HistoryEntry(50, m_src, m_dest, "Done", "电影", "", "", "2026-11-01 00:00:00", "tmdb", "500")
+
+        matched = aw.match_deleted_history_entries([e_mov], [m_dest], self.libs)
+        self.assertEqual([x.id for x in matched], [50])
+        items, stale = aw.plan_sync_delete_batch(
+            matched, [e_mov], aw.scan_library_inodes(self.libs), {_ino(m_src): [t1, t2]},
+            self.allowed, self.excluded, self.libs, respect_hr=False, now_ts=self.now,
+        )
+        self.assertEqual(stale, [])
+        self.assertEqual(items[0]["action"], "READY")
+        self.assertEqual(len(items[0]["torrents"]), 2)
+
+        # With respect_hr=True & min_seed_days=7 -> WAIT_HR (shortest seed is 2d)
+        items_hr, _ = aw.plan_sync_delete_batch(
+            matched, [e_mov], aw.scan_library_inodes(self.libs), {_ino(m_src): [t1, t2]},
+            self.allowed, self.excluded, self.libs, min_seed_days=7, respect_hr=True, now_ts=self.now,
+        )
+        self.assertEqual(items_hr[0]["action"], "WAIT_HR")
+
+        # 2. Recent wash replacement within grace period -> WAIT_GRACE (do not steal from wash buffer)
+        m_new_src = self._touch(os.path.join(self.movie, "DoneMov4K", "done4k.mkv"), b"4" * 2000)
+        m_new_dest = os.path.join(self.lib, "movie", "Done (2024)", "Done (2024) - 2160p.mkv")
+        os.makedirs(os.path.dirname(m_new_dest), exist_ok=True)
+        os.link(m_new_src, m_new_dest)
+        e_new = aw.HistoryEntry(51, m_new_src, m_new_dest, "Done", "电影", "", "", "2026-12-10 08:00:00", "tmdb", "500")
+        items_wg, _ = aw.plan_sync_delete_batch(
+            matched, [e_mov, e_new], aw.scan_library_inodes(self.libs), {_ino(m_src): [t1]},
+            self.allowed, self.excluded, self.libs, grace_hours=24, now_ts=self.now,
+        )
+        self.assertEqual(items_wg[0]["action"], "WAIT_GRACE")
+
+        # 3. Single episode deleted from 2-ep season pack -> SKIP_PACK; delete BOTH -> READY!
+        ep1 = self._touch(os.path.join(self.drama, "SeasonPack", "e01.mkv"), b"1" * 500)
+        ep2 = self._touch(os.path.join(self.drama, "SeasonPack", "e02.mkv"), b"2" * 500)
+        d1 = os.path.join(self.lib, "drama", "DramaX", "Season 1", "DramaX - S01E01.mkv")
+        d2 = os.path.join(self.lib, "drama", "DramaX", "Season 1", "DramaX - S01E02.mkv")
+        os.makedirs(os.path.dirname(d2), exist_ok=True)
+        os.link(ep2, d2)  # ep2 still in library
+        tp = self._make_tor("601", self.drama, [ep1, ep2], age_days=20)
+        he1 = aw.HistoryEntry(60, ep1, d1, "DramaX", "电视剧", "S01", "E01", "2026-09-01 00:00:00", "tmdb", "600")
+        he2 = aw.HistoryEntry(61, ep2, d2, "DramaX", "电视剧", "S01", "E02", "2026-09-01 00:00:00", "tmdb", "600")
+
+        it_one, _ = aw.plan_sync_delete_batch(
+            [he1], [he1, he2], aw.scan_library_inodes(self.libs), {_ino(ep1): [tp], _ino(ep2): [tp]},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual(it_one[0]["action"], "SKIP_PACK")
+
+        # Remove ep2 from library and delete entire Season 1 folder -> both READY!
+        os.remove(d2)
+        os.rmdir(os.path.dirname(d2))
+        m_season = aw.match_deleted_history_entries([he1, he2], [os.path.dirname(d2)], self.libs)
+        self.assertEqual(len(m_season), 2)
+        it_all, _ = aw.plan_sync_delete_batch(
+            m_season, [he1, he2], aw.scan_library_inodes(self.libs), {_ino(ep1): [tp], _ino(ep2): [tp]},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual([x["action"] for x in it_all], ["READY", "READY"])
+
+        # 4. Library root itself must NEVER match
+        self.assertEqual(aw.match_deleted_history_entries([he1], [self.lib], self.libs), [])
+
+    def test_download_file_deleted_orphan_torrent_lookup(self) -> None:
+        solo = self._touch(os.path.join(self.movie, "Solo", "solo.mkv"), b"z" * 100)
+        t_solo = self._make_tor("701", self.movie, [solo])
+        os.remove(solo)  # already deleted by MoviePilot
+        t_solo.file_inodes.clear()
+        rm, sk = aw.find_orphan_torrents_for_deleted_src(solo, [t_solo], set(), self.allowed, self.excluded)
+        self.assertEqual([t.tid for t in rm], ["701"])
+        self.assertEqual(sk, [])
+
+        # Multi-video pack where second video still exists on disk -> skipped!
+        p1 = self._touch(os.path.join(self.drama, "Multi", "e1.mkv"), b"1" * 100)
+        p2 = self._touch(os.path.join(self.drama, "Multi", "e2.mkv"), b"2" * 100)
+        t_multi = self._make_tor("702", self.drama, [p1, p2])
+        os.remove(p1)
+        rm2, sk2 = aw.find_orphan_torrents_for_deleted_src(p1, [t_multi], set(), self.allowed, self.excluded)
+        self.assertEqual(rm2, [])
+        self.assertEqual(len(sk2), 1)
 
 
 if __name__ == "__main__":
