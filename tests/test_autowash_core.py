@@ -1,0 +1,412 @@
+"""AutoWash 核心识别与安全门禁单元测试（无需 MoviePilot 运行时）。"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+
+def _install_mp_stubs() -> None:
+    """注入轻量级 app.* / apscheduler.* stub 以便离线导入插件模块。"""
+    if "apscheduler" not in sys.modules:
+        aps = types.ModuleType("apscheduler")
+        aps_sched = types.ModuleType("apscheduler.schedulers")
+        aps_bg = types.ModuleType("apscheduler.schedulers.background")
+        aps_trig = types.ModuleType("apscheduler.triggers")
+        aps_cron = types.ModuleType("apscheduler.triggers.cron")
+
+        class _DummyScheduler:
+            def __init__(self, timezone=None):
+                self.timezone = None
+                self.running = False
+
+            def add_job(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                self.running = True
+
+            def remove_all_jobs(self):
+                pass
+
+            def shutdown(self, wait=False):
+                self.running = False
+
+        class _DummyCron:
+            @staticmethod
+            def from_crontab(expr):
+                return expr
+
+        aps_bg.BackgroundScheduler = _DummyScheduler
+        aps_cron.CronTrigger = _DummyCron
+        sys.modules.update({
+            "apscheduler": aps,
+            "apscheduler.schedulers": aps_sched,
+            "apscheduler.schedulers.background": aps_bg,
+            "apscheduler.triggers": aps_trig,
+            "apscheduler.triggers.cron": aps_cron,
+        })
+
+    if "app" in sys.modules:
+        return
+
+    app_mod = types.ModuleType("app")
+    db_mod = types.ModuleType("app.db")
+    oper_mod = types.ModuleType("app.db.oper")
+    th_mod = types.ModuleType("app.db.oper.transferhistory")
+    plugins_mod = types.ModuleType("app.plugins")
+    schemas_mod = types.ModuleType("app.schemas")
+    types_mod = types.ModuleType("app.schemas.types")
+    sdk_mod = types.ModuleType("app.sdk")
+    sdk_cfg = types.ModuleType("app.sdk.config")
+    sdk_evt = types.ModuleType("app.sdk.events")
+    sdk_log = types.ModuleType("app.sdk.logging")
+    sdk_srv = types.ModuleType("app.sdk.services")
+
+    class _TransferHistoryOper:
+        def list_by_date(self, date: str):
+            return []
+
+        def delete(self, historyid: int):
+            pass
+
+    class _PluginBase:
+        def __init__(self):
+            self._store = {}
+            self._messages = []
+
+        def save_data(self, key, value):
+            self._store[key] = value
+
+        def get_data(self, key):
+            return self._store.get(key)
+
+        def update_config(self, cfg):
+            self._cfg = cfg
+
+        def post_message(self, **kwargs):
+            self._messages.append(kwargs)
+
+    class _EventType:
+        TransferComplete = "transfer.complete"
+
+    class _NotificationType:
+        Plugin = "Plugin"
+
+    class _EventManager:
+        @staticmethod
+        def register(_evt):
+            def _dec(fn):
+                return fn
+            return _dec
+
+    class _Logger:
+        def info(self, *a, **k): pass
+        def warning(self, *a, **k): pass
+        def error(self, *a, **k): pass
+        def debug(self, *a, **k): pass
+
+    class _Settings:
+        TZ = "Asia/Shanghai"
+        API_TOKEN = "test-token"
+
+    class _DownloaderHelper:
+        def get_services(self):
+            return {}
+
+    th_mod.TransferHistoryOper = _TransferHistoryOper
+    plugins_mod._PluginBase = _PluginBase
+    types_mod.EventType = _EventType
+    types_mod.NotificationType = _NotificationType
+    sdk_cfg.settings = _Settings()
+    sdk_evt.Event = object
+    sdk_evt.eventmanager = _EventManager()
+    sdk_log.logger = _Logger()
+    sdk_srv.DownloaderHelper = _DownloaderHelper
+
+    sys.modules.update({
+        "app": app_mod,
+        "app.db": db_mod,
+        "app.db.oper": oper_mod,
+        "app.db.oper.transferhistory": th_mod,
+        "app.plugins": plugins_mod,
+        "app.schemas": schemas_mod,
+        "app.schemas.types": types_mod,
+        "app.sdk": sdk_mod,
+        "app.sdk.config": sdk_cfg,
+        "app.sdk.events": sdk_evt,
+        "app.sdk.logging": sdk_log,
+        "app.sdk.services": sdk_srv,
+    })
+
+
+def _load_autowash():
+    _install_mp_stubs()
+    mod_path = Path(__file__).resolve().parent.parent / "plugins.v3" / "autowash" / "__init__.py"
+    spec = importlib.util.spec_from_file_location("autowash_plugin", mod_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["autowash_plugin"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+aw = _load_autowash()
+
+
+def _ino(path: str) -> Tuple[int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino)
+
+
+class TestAutoWashCore(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self._tmp.name)
+        self.movie = os.path.join(self.root, "Movie")
+        self.drama = os.path.join(self.root, "Drama")
+        self.collection = os.path.join(self.root, "Collection", "Movie")
+        self.recycle = os.path.join(self.root, "#recycle")
+        self.lib = os.path.join(self.root, "library")
+        for d in (self.movie, self.drama, self.collection, self.recycle, os.path.join(self.lib, "movie"), os.path.join(self.lib, "drama")):
+            os.makedirs(d, exist_ok=True)
+        self.allowed = [self.movie, self.drama]
+        self.excluded = [os.path.join(self.root, "Collection"), self.recycle]
+        self.libs = [self.lib]
+        self.now = aw.parse_dt_ts("2026-12-10 12:00:00")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _touch(self, path: str, content: bytes = b"video-data") -> str:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+        return path
+
+    def _make_tor(
+        self,
+        tid: str,
+        save_path: str,
+        files: List[str],
+        age_days: float = 10.0,
+        downloader: str = "tr",
+        dl_type: str = "transmission",
+    ):
+        inodes = set()
+        ino_paths: Dict[Tuple[int, int], List[str]] = {}
+        for fp in files:
+            ik = _ino(fp)
+            inodes.add(ik)
+            ino_paths.setdefault(ik, []).append(fp)
+        added = self.now - age_days * 86400.0
+        return aw.TorrentRef(
+            downloader=downloader,
+            dl_type=dl_type,
+            tid=tid,
+            infohash=f"hash_{tid}",
+            name=f"tor_{tid}",
+            save_path=save_path,
+            local_save_path=save_path,
+            tracker_hosts=["tracker.example.com"],
+            added_ts=added,
+            done_ts=added,
+            file_inodes=inodes,
+            inode_paths=ino_paths,
+            file_count=len(files),
+        )
+
+    def test_helpers_path_mapping_and_symlink_escape(self) -> None:
+        maps = aw.parse_path_mappings("/data/media:/downloads/media\n/data:/downloads")
+        self.assertEqual(aw.apply_path_mapping("/data/media/Movie/a.mkv", maps), "/downloads/media/Movie/a.mkv")
+        self.assertEqual(aw.apply_path_mapping("/data/other/x.mkv", maps), "/downloads/other/x.mkv")
+
+        secret = self._touch(os.path.join(self.collection, "disc.mkv"))
+        escape = os.path.join(self.movie, "escape.mkv")
+        os.symlink(secret, escape)
+        self.assertFalse(aw.is_safe_src_path(escape, self.allowed, self.excluded))
+        self.assertFalse(aw.is_safe_src_path(secret, self.allowed, self.excluded))
+
+    def test_extract_part_and_variant(self) -> None:
+        self.assertEqual(aw.extract_part("辉夜 (2022)-part1 - 1080p.mkv"), "part1")
+        self.assertEqual(aw.extract_part("五哈 - S02E00-PartD - 1080p.mp4"), "partd")
+        self.assertEqual(aw.extract_part("电影 (2024) - 2160p.mkv"), "")
+        self.assertEqual(aw.extract_variant("极限挑战 - S01E02 - 番外 - 1080p.mp4"), "番外")
+        self.assertEqual(aw.extract_variant("Movie.2024.REPACK.IMAX.2160p.mkv"), "")
+
+    def test_washed_movie_with_recycle_hardlink_is_ready(self) -> None:
+        old_src = self._touch(os.path.join(self.movie, "OldRelease", "movie.1080p.mkv"), b"1" * 100)
+        os.link(old_src, os.path.join(self.recycle, "movie.1080p.mkv"))  # st_nlink == 2!
+        old_dest = os.path.join(self.lib, "movie", "Test (2024)", "Test (2024) - 1080p - Old.mkv")
+        old_nfo = self._touch(os.path.join(self.lib, "movie", "Test (2024)", "Test (2024) - 1080p - Old.nfo"), b"nfo")
+        old_srt = self._touch(os.path.join(self.lib, "movie", "Test (2024)", "Test (2024) - 1080p - Old.zh.srt"), b"srt")
+
+        new_src = self._touch(os.path.join(self.movie, "NewRelease", "movie.4k.mkv"), b"2" * 200)
+        new_dest = os.path.join(self.lib, "movie", "Test (2024)", "Test (2024) - 2160p - New.mkv")
+        os.link(new_src, new_dest)
+
+        # Renamed cross-seed hardlink inside Movie/
+        xseed = os.path.join(self.movie, "CrossSeedAlias", "movie.1080p.mkv")
+        os.makedirs(os.path.dirname(xseed), exist_ok=True)
+        os.link(old_src, xseed)
+
+        t1 = self._make_tor("101", self.movie, [old_src], age_days=30)
+        t2 = self._make_tor("102", self.movie, [xseed], age_days=15)
+        ino_map = {_ino(old_src): [t1, t2]}
+
+        entries = [
+            aw.HistoryEntry(1, old_src, old_dest, "Test", "电影", "", "", "2026-11-01 10:00:00", "tmdb", "999"),
+            aw.HistoryEntry(2, new_src, new_dest, "Test", "电影", "", "", "2026-12-08 10:00:00", "tmdb", "999"),
+        ]
+        lib_inodes = aw.scan_library_inodes(self.libs)
+        cands = aw.discover_candidates(
+            entries, lib_inodes, ino_map, self.allowed, self.excluded, self.libs,
+            grace_hours=24, min_seed_days=7, now_ts=self.now,
+        )
+        self.assertEqual(len(cands), 1)
+        c = cands[0]
+        self.assertEqual(c.action, "READY")
+        self.assertEqual(c.old_nlink, 3)  # old_src + recycle + xseed
+        self.assertEqual(len(c.torrents), 2)
+        self.assertEqual(sorted(c.orphan_sidecars), sorted([old_nfo, old_srt]))
+
+        removed = aw.delete_candidate_files(c, self.allowed, self.excluded, self.libs, set(), True)
+        self.assertIn(old_src, removed)
+        self.assertIn(xseed, removed)
+        self.assertFalse(os.path.exists(old_src))
+        self.assertFalse(os.path.exists(xseed))
+        self.assertFalse(os.path.exists(os.path.dirname(old_src)))
+        self.assertFalse(os.path.exists(os.path.dirname(xseed)))
+        self.assertTrue(os.path.isdir(self.movie))  # allowlist root preserved
+        self.assertFalse(os.path.exists(old_nfo))
+        self.assertFalse(os.path.exists(old_srt))
+        self.assertTrue(os.path.isfile(new_dest))
+
+    def test_pack_protection_and_protected_dir_and_disc(self) -> None:
+        # 1. Pack protection: torrent contains old_ep + still_active_ep
+        ep1 = self._touch(os.path.join(self.drama, "Pack", "s01e01.mkv"))
+        ep2 = self._touch(os.path.join(self.drama, "Pack", "s01e02.mkv"))
+        ep2_lib = os.path.join(self.lib, "drama", "Show", "Season 1", "Show - S01E02 - 1080p.mkv")
+        os.makedirs(os.path.dirname(ep2_lib), exist_ok=True)
+        os.link(ep2, ep2_lib)
+
+        ep1_new_src = self._touch(os.path.join(self.drama, "Single4K", "s01e01.4k.mkv"), b"new")
+        ep1_new_lib = os.path.join(self.lib, "drama", "Show", "Season 1", "Show - S01E01 - 2160p.mkv")
+        os.link(ep1_new_src, ep1_new_lib)
+
+        t_pack = self._make_tor("201", self.drama, [ep1, ep2], age_days=20)
+        entries = [
+            aw.HistoryEntry(10, ep1, os.path.join(self.lib, "drama", "Show", "Season 1", "Show - S01E01 - 1080p.mkv"), "Show", "电视剧", "S01", "E01", "2026-10-01 00:00:00", "tmdb", "11"),
+            aw.HistoryEntry(11, ep1_new_src, ep1_new_lib, "Show", "电视剧", "S01", "E01", "2026-12-01 00:00:00", "tmdb", "11"),
+        ]
+        cands = aw.discover_candidates(
+            entries, aw.scan_library_inodes(self.libs), {_ino(ep1): [t_pack]},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual(cands[0].action, "SKIP_PACK")
+
+        # 2. Protected Collection cross-seed
+        m_old = self._touch(os.path.join(self.movie, "OldM", "m.mkv"))
+        m_col = os.path.join(self.collection, "m.mkv")
+        os.link(m_old, m_col)
+        m_new = self._touch(os.path.join(self.movie, "NewM", "m4k.mkv"), b"4k")
+        m_new_lib = os.path.join(self.lib, "movie", "M (2020)", "M (2020) - 2160p.mkv")
+        os.makedirs(os.path.dirname(m_new_lib), exist_ok=True)
+        os.link(m_new, m_new_lib)
+        t_col = self._make_tor("301", self.collection, [m_col], age_days=50)
+        c2 = aw.discover_candidates(
+            [
+                aw.HistoryEntry(20, m_old, os.path.join(self.lib, "movie", "M (2020)", "M (2020) - 1080p.mkv"), "M", "电影", "", "", "2026-01-01 00:00:00", "tmdb", "22"),
+                aw.HistoryEntry(21, m_new, m_new_lib, "M", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "22"),
+            ],
+            aw.scan_library_inodes(self.libs), {_ino(m_old): [t_col]},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual(c2[0].action, "SKIP_PROTECTED")
+
+        # 3. BDMV disc guard
+        disc_f = self._touch(os.path.join(self.movie, "Disc", "BDMV", "STREAM", "00000.m2ts"))
+        c3 = aw.discover_candidates(
+            [
+                aw.HistoryEntry(30, disc_f, os.path.join(self.lib, "movie", "M (2020)", "BDMV", "STREAM", "00000.m2ts"), "M", "电影", "", "", "2026-01-01 00:00:00", "tmdb", "22"),
+                aw.HistoryEntry(31, m_new, m_new_lib, "M", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "22"),
+            ],
+            aw.scan_library_inodes(self.libs), {},
+            self.allowed, self.excluded, self.libs, allow_disc=False, now_ts=self.now,
+        )
+        self.assertEqual(c3[0].action, "SKIP_DISC")
+
+    def test_grace_hr_and_part_variant_isolation(self) -> None:
+        old_s = self._touch(os.path.join(self.movie, "A", "a.mkv"))
+        new_s = self._touch(os.path.join(self.movie, "B", "b.mkv"), b"new")
+        new_d = os.path.join(self.lib, "movie", "Film (2025)", "Film (2025) - 2160p.mkv")
+        os.makedirs(os.path.dirname(new_d), exist_ok=True)
+        os.link(new_s, new_d)
+        t_young = self._make_tor("401", self.movie, [old_s], age_days=2.0)
+
+        # Within 24h grace period
+        c_grace = aw.discover_candidates(
+            [
+                aw.HistoryEntry(1, old_s, os.path.join(self.lib, "movie", "Film (2025)", "Film (2025) - 1080p.mkv"), "Film", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "44"),
+                aw.HistoryEntry(2, new_s, new_d, "Film", "电影", "", "", "2026-12-10 06:00:00", "tmdb", "44"),
+            ],
+            aw.scan_library_inodes(self.libs), {_ino(old_s): [t_young]},
+            self.allowed, self.excluded, self.libs, grace_hours=24, min_seed_days=7, now_ts=self.now,
+        )
+        self.assertEqual(c_grace[0].action, "WAIT_GRACE")
+
+        # Past grace, within H&R
+        c_hr = aw.discover_candidates(
+            [
+                aw.HistoryEntry(1, old_s, os.path.join(self.lib, "movie", "Film (2025)", "Film (2025) - 1080p.mkv"), "Film", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "44"),
+                aw.HistoryEntry(2, new_s, new_d, "Film", "电影", "", "", "2026-12-05 00:00:00", "tmdb", "44"),
+            ],
+            aw.scan_library_inodes(self.libs), {_ino(old_s): [t_young]},
+            self.allowed, self.excluded, self.libs, grace_hours=24, min_seed_days=7, now_ts=self.now,
+        )
+        self.assertEqual(c_hr[0].action, "WAIT_HR")
+
+        # Variant isolation: 番外 does NOT match main feature
+        c_var = aw.discover_candidates(
+            [
+                aw.HistoryEntry(1, old_s, os.path.join(self.lib, "movie", "Film (2025)", "Film (2025) - 番外 - 1080p.mkv"), "Film", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "44"),
+                aw.HistoryEntry(2, new_s, new_d, "Film", "电影", "", "", "2026-12-05 00:00:00", "tmdb", "44"),
+            ],
+            aw.scan_library_inodes(self.libs), {},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual(c_var, [])
+
+        # Multi-part isolation: part2 does NOT replace part1
+        p2_d = os.path.join(self.lib, "movie", "Film (2025)", "Film (2025)-part2 - 1080p.mkv")
+        os.link(new_s, p2_d)
+        c_part = aw.discover_candidates(
+            [
+                aw.HistoryEntry(1, old_s, os.path.join(self.lib, "movie", "Film (2025)", "Film (2025)-part1 - 1080p.mkv"), "Film", "电影", "", "", "2026-12-01 00:00:00", "tmdb", "45"),
+                aw.HistoryEntry(2, new_s, p2_d, "Film", "电影", "", "", "2026-12-05 00:00:00", "tmdb", "45"),
+            ],
+            aw.scan_library_inodes(self.libs), {},
+            self.allowed, self.excluded, self.libs, now_ts=self.now,
+        )
+        self.assertEqual(c_part, [])
+
+    def test_atomic_group_selection_and_unique_torrent_count(self) -> None:
+        shared = [{"downloader": "tr", "tid": "610"}, {"downloader": "tr", "tid": "611"}]
+        solo = [{"downloader": "tr", "tid": "900"}]
+        c1 = aw.WashCandidate(1, "S", "电视剧", "tmdb:1", "S01", "E01", "/a", "/b", "", 10, 1, 9, "/n", "", "READY", "", torrents=shared)
+        c2 = aw.WashCandidate(2, "S", "电视剧", "tmdb:1", "S01", "E02", "/c", "/d", "", 10, 1, 9, "/n", "", "READY", "", torrents=shared)
+        c3 = aw.WashCandidate(3, "M", "电影", "tmdb:2", "", "", "/e", "/f", "", 10, 1, 9, "/n", "", "READY", "", torrents=solo)
+
+        self.assertEqual(aw.count_unique_torrents([c1, c2, c3]), 3)
+        picked = aw.select_atomic_groups([c1, c2, c3], max_groups=1)
+        self.assertEqual([x.history_id for x in picked], [1, 2])
+
+
+if __name__ == "__main__":
+    unittest.main()
