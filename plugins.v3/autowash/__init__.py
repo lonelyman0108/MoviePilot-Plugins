@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -60,6 +61,8 @@ EXTRA_VIDEO_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_ORPHAN_GROUPS = 50
+DELETE_ARM_TTL_SEC = 60.0
+NOTICE_TTL_SEC = 300.0
 
 PART_RE = re.compile(
     r"-(part\d+|part[a-z]|cd\d+|disc\d+|disk\d+|dvd\d+)(?=\s+-|\.)",
@@ -270,6 +273,109 @@ def is_extra_video(rel_in_pkg: str, filename: str) -> bool:
     return bool(EXTRA_VIDEO_RE.search(stem))
 
 
+def split_group_display(group_key: str) -> Tuple[str, str]:
+    """将资源包键拆分为 `(目录名, 所属路径前缀)` 以便界面两行清晰展示。"""
+    parts = [p for p in str(group_key or "").replace("\\", "/").split("/") if p]
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[-1], " / ".join(parts[:-1])
+
+
+def resolve_group_path(
+    group_key: str,
+    allowed_src_dirs: List[str],
+    exclude_dirs: List[str],
+) -> Optional[str]:
+    """根据 `group_key` 严格解析对应的源目录/文件绝对路径，防止路径穿越与误删根目录。"""
+    if not group_key or not allowed_src_dirs:
+        return None
+    parts = [p for p in str(group_key).replace("\\", "/").split("/") if p]
+    if len(parts) < 2 or any(p in (".", "..") for p in parts):
+        return None
+    root_label = parts[0]
+    rel_sub = os.path.join(*parts[1:])
+    allowed_norm = {os.path.normpath(r) for r in allowed_src_dirs}
+    for src_root in allowed_src_dirs:
+        if os.path.basename(os.path.normpath(src_root)) != root_label:
+            continue
+        candidate = os.path.normpath(os.path.join(src_root, rel_sub))
+        if candidate in allowed_norm:
+            continue
+        if not os.path.exists(candidate):
+            continue
+        if is_safe_src_path(candidate, allowed_src_dirs, exclude_dirs):
+            return candidate
+    return None
+
+
+def safe_delete_orphan_package(
+    pkg_path: str,
+    allowed_src_dirs: List[str],
+    exclude_dirs: List[str],
+    seeded_inodes: Set[Tuple[int, int]],
+    lib_video_inodes: Set[Tuple[int, int]],
+    allow_disc: bool = False,
+) -> Tuple[int, int]:
+    """实时复核后整包删除未做种且无视频入库的资源目录/文件，返回 `(删除文件数, 释放字节数)`。
+
+    注意：若包内包含已硬链至媒体库的字幕/附属文件（`st_nlink >= 2`），删除源目录入口不会影响媒体库副本。
+    """
+    norm = os.path.normpath(pkg_path)
+    allowed_norm = {os.path.normpath(r) for r in allowed_src_dirs}
+    if norm in allowed_norm or not is_safe_src_path(norm, allowed_src_dirs, exclude_dirs):
+        raise ValueError("目标路径不在允许清理的源目录白名单内或属于根目录")
+    if not os.path.exists(norm):
+        raise FileNotFoundError("目标路径不存在或已被删除")
+
+    if not allow_disc:
+        if os.path.isdir(norm) and any(os.path.isdir(os.path.join(norm, d)) for d in ("BDMV", "VIDEO_TS")):
+            raise ValueError("检测到原盘目录结构（BDMV/VIDEO_TS），已阻止删除")
+        if os.path.isfile(norm) and contains_disc_structure(norm):
+            raise ValueError("检测到原盘目录结构（BDMV/VIDEO_TS），已阻止删除")
+
+    total_files = 0
+    total_bytes = 0
+    if os.path.isfile(norm) or os.path.islink(norm):
+        st = os.stat(norm)
+        ik = (st.st_dev, st.st_ino)
+        if ik in seeded_inodes:
+            raise ValueError("文件仍在下载器做种中，已阻止删除")
+        if os.path.splitext(norm)[1].lower() in VIDEO_EXTS and ik in lib_video_inodes:
+            raise ValueError("视频文件仍在媒体库引用中，已阻止删除")
+        total_files = 1
+        total_bytes = st.st_size
+        os.remove(norm)
+        return total_files, total_bytes
+
+    seen_inodes: Set[Tuple[int, int]] = set()
+    for root, dirs, files in os.walk(norm):
+        if not allow_disc and any(d.upper() in DISC_DIR_NAMES for d in dirs):
+            raise ValueError("目录内包含原盘结构（BDMV/VIDEO_TS），已阻止删除")
+        dirs[:] = [d for d in dirs if d not in SKIP_DIR_NAMES]
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if os.path.islink(fp):
+                continue
+            ik = (st.st_dev, st.st_ino)
+            if ik in seeded_inodes:
+                raise ValueError(f"目录内存在正在做种的文件：{name}")
+            if os.path.splitext(name)[1].lower() in VIDEO_EXTS and ik in lib_video_inodes:
+                raise ValueError(f"目录内存在媒体库引用的视频文件：{name}")
+            total_files += 1
+            if ik not in seen_inodes:
+                seen_inodes.add(ik)
+                total_bytes += st.st_size
+
+    shutil.rmtree(norm)
+    return total_files, total_bytes
+
+
 def scan_orphan_source_files(
     allowed_src_dirs: List[str],
     exclude_dirs: List[str],
@@ -291,6 +397,7 @@ def scan_orphan_source_files(
     # 每个资源包的去重文件索引
     pkg_videos: Dict[str, Dict[Tuple[int, int], Tuple[int, int, str, bool, bool, bool]]] = defaultdict(dict)
     pkg_others: Dict[str, Dict[Tuple[int, int], int]] = defaultdict(dict)
+    pkg_paths: Dict[str, str] = {}
 
     for src_root in allowed_src_dirs:
         if not os.path.isdir(src_root):
@@ -313,6 +420,9 @@ def scan_orphan_source_files(
                     continue
                 ik = (st.st_dev, st.st_ino)
                 gk, rel_in_pkg = derive_release_group_key(src_root, fp)
+                if gk not in pkg_paths:
+                    rel_parts = [p for p in gk.split("/")[1:] if p]
+                    pkg_paths[gk] = os.path.normpath(os.path.join(src_root, *rel_parts)) if rel_parts else os.path.normpath(src_root)
                 ext = os.path.splitext(name)[1].lower()
                 if ext in VIDEO_EXTS:
                     if ik not in pkg_videos[gk]:
@@ -379,6 +489,7 @@ def scan_orphan_source_files(
             ul_disk_bytes += disk_bytes
             unlinked_rows.append({
                 "group": gk,
+                "path": pkg_paths.get(gk, ""),
                 "pkg_kind": pkg_kind,
                 "file_count": len(vids),
                 "main_file_count": main_cnt,
@@ -833,7 +944,7 @@ class AutoWash(_PluginBase):
     plugin_name = "洗版自动清理"
     plugin_desc = "基于 inode 精确匹配旧版源文件与 qB/TR 全部辅种，自动清理已替换旧版并提供只读未做种文件审计。"
     plugin_icon = "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "lonelyman0108"
     author_url = "https://github.com/lonelyman0108"
     plugin_config_prefix = "autowash_"
@@ -943,8 +1054,59 @@ class AutoWash(_PluginBase):
                 "methods": ["GET"],
                 "summary": "获取最近一次洗版清理扫描报告",
                 "description": "返回最近一次 AutoWash 扫描摘要、候选项及历史统计。",
-            }
+            },
+            {
+                "path": "/rescan",
+                "endpoint": self._api_rescan,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "立即重新扫描媒体库与下载器",
+                "description": "在详情页触发一次同步扫描并刷新页面数据。",
+            },
+            {
+                "path": "/arm_delete",
+                "endpoint": self._api_arm_delete,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "发起整包删除二次确认",
+                "description": "为指定未做种未入库资源包开启 60 秒二次确认状态。",
+            },
+            {
+                "path": "/cancel_delete",
+                "endpoint": self._api_cancel_delete,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "取消整包删除确认",
+                "description": "清除当前待确认的整包删除状态。",
+            },
+            {
+                "path": "/delete_package",
+                "endpoint": self._api_delete_package,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "确认整包删除未做种未入库资源",
+                "description": "实时复核下载器与媒体库后删除指定资源包目录。",
+            },
         ]
+
+    def _set_notice(self, ntype: str, text: str) -> None:
+        self.save_data("last_notice", {
+            "type": ntype,
+            "text": text,
+            "expires": time.time() + NOTICE_TTL_SEC,
+        })
+
+    def _get_active_notice(self) -> Optional[Dict[str, Any]]:
+        notice = self.get_data("last_notice")
+        if isinstance(notice, dict) and float(notice.get("expires", 0)) > time.time():
+            return notice
+        return None
+
+    def _get_armed_group(self) -> str:
+        pending = self.get_data("pending_delete")
+        if isinstance(pending, dict) and float(pending.get("expires", 0)) > time.time():
+            return str(pending.get("group") or "")
+        return ""
 
     def _api_get_report(self, apikey: str = "") -> Dict[str, Any]:
         if apikey != settings.API_TOKEN:
@@ -958,6 +1120,132 @@ class AutoWash(_PluginBase):
                 "history": (self.get_data("history") or [])[:50],
             },
         }
+
+    def _api_rescan(self) -> Dict[str, Any]:
+        self.save_data("pending_delete", None)
+        report = self.run_task(force_notify=False)
+        if not report:
+            self._set_notice("warning", "上一次扫描任务仍在执行中，请稍后刷新。")
+            return {"success": False, "message": "任务正在运行中", "data": None}
+        if report.get("error"):
+            self._set_notice("error", str(report["error"]))
+            return {"success": False, "message": str(report["error"]), "data": None}
+        self._set_notice(
+            "success",
+            f"已完成重新扫描（耗时 {report.get('elapsed_sec', 0)} 秒，索引 {report.get('torrent_count', 0)} 个种子）。",
+        )
+        return {"success": True, "message": "扫描完成", "data": None}
+
+    def _api_arm_delete(self, group: str = "") -> Dict[str, Any]:
+        if not group:
+            return {"success": False, "message": "缺少资源包标识", "data": None}
+        report = self.get_data("last_report") or {}
+        groups = (report.get("orphan_audit") or {}).get("unlinked_groups") or []
+        if not any(g.get("group") == group for g in groups):
+            self._set_notice("warning", f"未在最新审计结果中找到资源包：{group}，请先重新扫描。")
+            return {"success": False, "message": "资源包不在最新审计列表中", "data": None}
+        self.save_data("pending_delete", {
+            "group": group,
+            "expires": time.time() + DELETE_ARM_TTL_SEC,
+        })
+        return {"success": True, "message": "请在 60 秒内确认删除", "data": None}
+
+    def _api_cancel_delete(self) -> Dict[str, Any]:
+        self.save_data("pending_delete", None)
+        return {"success": True, "message": "已取消", "data": None}
+
+    def _api_delete_package(self, group: str = "") -> Dict[str, Any]:
+        if not group:
+            return {"success": False, "message": "缺少资源包标识", "data": None}
+        armed = self._get_armed_group()
+        if armed != group:
+            self._set_notice("warning", "删除确认已超时或目标不匹配，请重新点击「删除」发起确认。")
+            return {"success": False, "message": "删除确认已超时", "data": None}
+
+        if not self._lock.acquire(blocking=False):
+            self._set_notice("warning", "当前有扫描或清理任务正在运行，请稍后重试。")
+            return {"success": False, "message": "任务繁忙", "data": None}
+
+        try:
+            self.save_data("pending_delete", None)
+            allowed_src_dirs = parse_lines(self._allowed_src_dirs)
+            exclude_dirs = parse_lines(self._exclude_dirs)
+            library_dirs = parse_lines(self._library_dirs)
+            mappings = parse_path_mappings(self._path_mappings)
+
+            pkg_path = resolve_group_path(group, allowed_src_dirs, exclude_dirs)
+            if not pkg_path:
+                msg = f"无法定位或无权操作目标目录：{group}"
+                self._set_notice("error", msg)
+                return {"success": False, "message": msg, "data": None}
+
+            # 删除前强制实时复核所有下载器与媒体库
+            _, all_torrents = self._collect_downloaders(mappings)
+            seeded_inodes: Set[Tuple[int, int]] = set()
+            for tr in all_torrents:
+                seeded_inodes.update(tr.file_inodes)
+            lib_video_inodes = scan_library_inodes(library_dirs)
+
+            del_files, freed_bytes = safe_delete_orphan_package(
+                pkg_path=pkg_path,
+                allowed_src_dirs=allowed_src_dirs,
+                exclude_dirs=exclude_dirs,
+                seeded_inodes=seeded_inodes,
+                lib_video_inodes=lib_video_inodes,
+                allow_disc=self._allow_disc,
+            )
+
+            ts_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            display_name, _ = split_group_display(group)
+            prev_hist = self.get_data("history") or []
+            entry = {
+                "time": ts_str,
+                "history_id": 0,
+                "title": f"[手动整包] {display_name}",
+                "seasons": "",
+                "episodes": "",
+                "size": freed_bytes,
+                "old_src": pkg_path,
+                "removed_torrents": 0,
+                "removed_files_count": del_files,
+            }
+            self.save_data("history", ([entry] + prev_hist)[:MAX_HISTORY_RECORDS])
+
+            prev_stats = self.get_data("stats") or {}
+            self.save_data("stats", {
+                "total_files": int(prev_stats.get("total_files", 0)) + del_files,
+                "total_bytes": int(prev_stats.get("total_bytes", 0)) + freed_bytes,
+                "total_torrents": int(prev_stats.get("total_torrents", 0)),
+            })
+
+            report = dict(self.get_data("last_report") or {})
+            orphan = dict(report.get("orphan_audit") or {})
+            if orphan:
+                old_groups = orphan.get("unlinked_groups") or []
+                removed_item = next((g for g in old_groups if g.get("group") == group), None)
+                new_groups = [g for g in old_groups if g.get("group") != group]
+                orphan["unlinked_groups"] = new_groups
+                orphan["unlinked_group_count"] = max(0, int(orphan.get("unlinked_group_count", len(old_groups))) - 1)
+                if removed_item:
+                    orphan["unlinked_file_count"] = max(0, int(orphan.get("unlinked_file_count", 0)) - int(removed_item.get("file_count", 0)))
+                    orphan["unlinked_total_bytes"] = max(0, int(orphan.get("unlinked_total_bytes", 0)) - int(removed_item.get("total_bytes", 0)))
+                    orphan["unlinked_disk_bytes"] = max(0, int(orphan.get("unlinked_disk_bytes", 0)) - int(removed_item.get("disk_bytes", 0)))
+                report["orphan_audit"] = orphan
+                self.save_data("last_report", report)
+
+            msg = f"已整包删除「{display_name}」（共 {del_files} 个文件，释放 {fmt_size(freed_bytes)}）。"
+            logger.info("AutoWash：%s", msg)
+            self._set_notice("success", msg)
+            if self._notify:
+                self.post_message(mtype=NotificationType.Plugin, title="【洗版自动清理】手动整包删除完成", text=msg)
+            return {"success": True, "message": msg, "data": None}
+        except Exception as err:
+            msg = f"删除失败，已中止操作：{err}"
+            logger.error("AutoWash：%s", msg)
+            self._set_notice("error", msg)
+            return {"success": False, "message": msg, "data": None}
+        finally:
+            self._lock.release()
 
     def get_service(self) -> List[Dict[str, Any]]:
         if not self._enabled or not self._cron:
@@ -1387,6 +1675,8 @@ class AutoWash(_PluginBase):
         stats = self.get_data("stats") or {}
         history = self.get_data("history") or []
         summary = report.get("summary") or {}
+        notice = self._get_active_notice()
+        armed_group = self._get_armed_group()
 
         ready_cnt = int(summary.get("READY", 0))
         ready_bytes = int(report.get("ready_total_bytes", 0))
@@ -1405,10 +1695,13 @@ class AutoWash(_PluginBase):
         ul_files = int(orphan.get("unlinked_file_count", 0))
         ul_bytes = int(orphan.get("unlinked_disk_bytes", orphan.get("unlinked_total_bytes", 0)))
         ul_grp_cnt = int(orphan.get("unlinked_group_count", 0))
-        lk_files = int(orphan.get("linked_file_count", 0))
         lk_bytes = int(orphan.get("linked_disk_bytes", orphan.get("linked_total_bytes", 0)))
         lk_grp_cnt = int(orphan.get("linked_group_count", 0))
         min_mb = orphan.get("min_size_mb", self._orphan_min_size_mb)
+
+        mode_raw = str(report.get("mode") or ("DRY-RUN" if self._dry_run else "APPLY"))
+        mode_label = "干跑预览" if mode_raw == "DRY-RUN" else "正式清理"
+        mode_color = "warning" if mode_raw == "DRY-RUN" else "primary"
 
         def kpi_card(title: str, value: str, sub: str, color: str) -> dict:
             return {
@@ -1417,14 +1710,19 @@ class AutoWash(_PluginBase):
                 "content": [
                     {
                         "component": "VCard",
-                        "props": {"variant": "tonal", "color": color},
+                        "props": {"variant": "tonal", "color": color, "rounded": "lg", "class": "h-100"},
                         "content": [
                             {
                                 "component": "VCardText",
+                                "props": {"class": "pa-4"},
                                 "content": [
-                                    {"component": "div", "props": {"class": "text-caption"}, "text": title},
-                                    {"component": "div", "props": {"class": "text-h5 font-weight-bold my-1"}, "text": value},
-                                    {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": sub},
+                                    {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": title},
+                                    {
+                                        "component": "div",
+                                        "props": {"class": "text-h5 font-weight-bold my-1", "style": "font-variant-numeric: tabular-nums;"},
+                                        "text": value,
+                                    },
+                                    {"component": "div", "props": {"class": "text-caption text-medium-emphasis text-truncate"}, "text": sub},
                                 ],
                             }
                         ],
@@ -1432,109 +1730,98 @@ class AutoWash(_PluginBase):
                 ],
             }
 
-        banner_text = (
-            f"最近扫描：{report.get('timestamp', '尚未运行')} ｜ 模式：{report.get('mode', 'DRY-RUN')} ｜ "
+        def th(text: str, width: Optional[str] = None, align: str = "left") -> dict:
+            styles = ["white-space: nowrap;"]
+            if width:
+                styles.append(f"width: {width}; min-width: {width};")
+            if align == "right":
+                styles.append("text-align: right;")
+            elif align == "center":
+                styles.append("text-align: center;")
+            return {
+                "component": "th",
+                "props": {"class": "text-caption font-weight-medium text-no-wrap", "style": " ".join(styles)},
+                "text": text,
+            }
+
+        def empty_box(text: str) -> dict:
+            return {
+                "component": "div",
+                "props": {"class": "text-center text-body-2 text-medium-emphasis py-5"},
+                "text": text,
+            }
+
+        # 顶部状态栏（含「立即扫描」按钮）
+        status_text = (
+            f"最近扫描：{report.get('timestamp')}  ·  耗时 {report.get('elapsed_sec', 0)}s  ·  "
             f"已索引 {report.get('torrent_count', 0)} 个种子 / {report.get('library_inode_count', 0)} 个活跃视频"
-            if report
-            else "尚未执行过扫描。请先配置源目录白名单与媒体库目录，并开启「立即运行一次」进行干跑预览。"
+            if report.get("timestamp")
+            else "尚未执行扫描。请先在设置中配置源目录白名单与媒体库目录，随后点击「立即扫描」。"
         )
-        if report.get("error"):
-            banner_text += f" ｜ 异常：{report['error']}"
-
-        cand_rows = []
-        for c in (report.get("candidates") or [])[:100]:
-            label, chip_color = ACTION_META.get(c.get("action", ""), (c.get("action", ""), "default"))
-            ep = f" {c.get('seasons', '')}{c.get('episodes', '')}".strip()
-            title_text = f"{c.get('title', '')}" + (f" {ep}" if ep else "")
-            t_list = c.get("torrents") or []
-            cand_rows.append({
-                "component": "tr",
-                "content": [
-                    {
-                        "component": "td",
-                        "content": [
-                            {
-                                "component": "VChip",
-                                "props": {"size": "x-small", "color": chip_color, "variant": "flat"},
-                                "text": label,
-                            }
-                        ],
-                    },
-                    {"component": "td", "text": title_text},
-                    {"component": "td", "text": fmt_size(c.get("old_size", 0))},
-                    {"component": "td", "text": f"{len(t_list)} 种"},
-                    {"component": "td", "text": os.path.basename(c.get("old_src", ""))},
-                    {"component": "td", "text": c.get("reason", "")},
-                ],
-            })
-
-        hist_rows = []
-        for h in history[:50]:
-            ep = f" {h.get('seasons', '')}{h.get('episodes', '')}".strip()
-            title_text = f"{h.get('title', '')}" + (f" {ep}" if ep else "")
-            hist_rows.append({
-                "component": "tr",
-                "content": [
-                    {"component": "td", "text": h.get("time", "")},
-                    {"component": "td", "text": title_text},
-                    {"component": "td", "text": fmt_size(h.get("size", 0))},
-                    {"component": "td", "text": f"{h.get('removed_torrents', 0)} 个"},
-                    {"component": "td", "text": os.path.basename(h.get("old_src", ""))},
-                ],
-            })
-
-        unlinked_rows = []
-        for g in (orphan.get("unlinked_groups") or [])[:MAX_ORPHAN_GROUPS]:
-            kind = g.get("pkg_kind", "main")
-            if kind == "main":
-                rel_label, rel_color = "含正片包", "warning"
-            else:
-                rel_label, rel_color = "无正片残余", "secondary"
-            disk_sz = int(g.get("disk_bytes", g.get("total_bytes", 0)))
-            non_vid = int(g.get("non_video_bytes", 0))
-            size_text = fmt_size(disk_sz) + (f" (含附属 {fmt_size(non_vid)})" if non_vid >= 10 * 1024 * 1024 else "")
-            main_c = int(g.get("main_file_count", 0))
-            extra_c = int(g.get("extra_file_count", 0))
-            comp_text = f"正片 {main_c} / 附属 {extra_c}" if (main_c or extra_c) else f"{g.get('file_count', 0)} 个视频"
-            nl_val = int(g.get("max_nlink", 1))
-            unlinked_rows.append({
-                "component": "tr",
-                "content": [
-                    {
-                        "component": "td",
-                        "content": [
-                            {
-                                "component": "VChip",
-                                "props": {"size": "x-small", "color": rel_color, "variant": "tonal"},
-                                "text": rel_label,
-                            }
-                        ],
-                    },
-                    {"component": "td", "text": g.get("group", "")},
-                    {"component": "td", "text": comp_text},
-                    {"component": "td", "text": size_text},
-                    {"component": "td", "text": str(nl_val) + (" (含其他硬链)" if nl_val > 1 else "")},
-                ],
-            })
-
-        linked_rows = []
-        for g in (orphan.get("linked_groups") or [])[:MAX_ORPHAN_GROUPS]:
-            lib_c = int(g.get("library_file_count", g.get("file_count", 0)))
-            ext_c = int(g.get("extra_file_count", 0))
-            cnt_text = f"已入库 {lib_c}" + (f" + 附属 {ext_c}" if ext_c > 0 else "")
-            linked_rows.append({
-                "component": "tr",
-                "content": [
-                    {"component": "td", "text": g.get("group", "")},
-                    {"component": "td", "text": cnt_text},
-                    {"component": "td", "text": fmt_size(g.get("disk_bytes", g.get("total_bytes", 0)))},
-                    {"component": "td", "text": g.get("sample_file", "")},
-                ],
-            })
-
-        return [
+        elements: List[dict] = [
             {
                 "component": "VRow",
+                "content": [
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 12},
+                        "content": [
+                            {
+                                "component": "VCard",
+                                "props": {"variant": "tonal", "color": "error" if report.get("error") else "surface-variant", "rounded": "lg"},
+                                "content": [
+                                    {
+                                        "component": "VCardText",
+                                        "props": {"class": "d-flex flex-wrap align-center justify-space-between ga-3 py-3 px-4"},
+                                        "content": [
+                                            {
+                                                "component": "div",
+                                                "props": {"class": "d-flex flex-wrap align-center ga-2"},
+                                                "content": [
+                                                    {
+                                                        "component": "VChip",
+                                                        "props": {"size": "x-small", "color": mode_color, "variant": "flat", "class": "text-no-wrap"},
+                                                        "text": mode_label,
+                                                    },
+                                                    {
+                                                        "component": "span",
+                                                        "props": {"class": "text-body-2 text-medium-emphasis"},
+                                                        "text": f"{status_text}" + (f"  ·  异常：{report['error']}" if report.get("error") else ""),
+                                                    },
+                                                ],
+                                            },
+                                            {
+                                                "component": "VBtn",
+                                                "props": {
+                                                    "size": "small",
+                                                    "color": "primary",
+                                                    "variant": "tonal",
+                                                    "prepend-icon": "mdi-refresh",
+                                                    "class": "text-no-wrap",
+                                                },
+                                                "text": "立即扫描",
+                                                "events": {
+                                                    "click": {
+                                                        "api": "plugin/AutoWash/rescan",
+                                                        "method": "get",
+                                                        "params": {},
+                                                    }
+                                                },
+                                            },
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        if notice:
+            elements.append({
+                "component": "VRow",
+                "props": {"class": "mt-1"},
                 "content": [
                     {
                         "component": "VCol",
@@ -1543,272 +1830,496 @@ class AutoWash(_PluginBase):
                             {
                                 "component": "VAlert",
                                 "props": {
-                                    "type": "error" if report.get("error") else "info",
+                                    "type": notice.get("type", "info"),
                                     "variant": "tonal",
-                                    "text": banner_text,
+                                    "density": "compact",
+                                    "rounded": "lg",
+                                    "text": str(notice.get("text") or ""),
                                 },
                             }
                         ],
                     }
                 ],
-            },
-            {
+            })
+
+        if armed_group:
+            armed_name, _ = split_group_display(armed_group)
+            elements.append({
                 "component": "VRow",
-                "content": [
-                    kpi_card("待清理旧版", f"{ready_cnt} 项", f"{fmt_size(ready_bytes)} / {ready_tors} 个唯一辅种", "error" if ready_cnt else "success"),
-                    kpi_card("保护与跳过", f"{wait_cnt + skip_cnt} 项", f"冷却 {wait_cnt} / 安全跳过 {skip_cnt}", "warning" if wait_cnt else "secondary"),
-                    kpi_card(
-                        "整包未做种未入库",
-                        fmt_size(ul_bytes) if orphan else "未启用",
-                        f"{ul_grp_cnt} 个资源包 / {ul_files} 个视频（只读）" if orphan else "可在配置中开启只读审计",
-                        "warning" if ul_grp_cnt else "success",
-                    ),
-                    kpi_card("累计已清理", fmt_size(total_freed), f"{total_files} 个文件 / {total_tors} 个种子", "primary"),
-                ],
-            },
-            {
-                "component": "VRow",
-                "props": {"class": "mt-2"},
+                "props": {"class": "mt-1"},
                 "content": [
                     {
                         "component": "VCol",
                         "props": {"cols": 12},
                         "content": [
                             {
-                                "component": "VCard",
-                                "props": {"title": f"本次扫描候选项（{len(report.get('candidates') or [])}）"},
-                                "content": [
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            {
-                                                "component": "VTable",
-                                                "props": {"density": "compact", "hover": True},
-                                                "content": [
-                                                    {
-                                                        "component": "thead",
-                                                        "content": [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {"component": "th", "text": "状态"},
-                                                                    {"component": "th", "text": "媒体"},
-                                                                    {"component": "th", "text": "体积"},
-                                                                    {"component": "th", "text": "关联种子"},
-                                                                    {"component": "th", "text": "旧源文件"},
-                                                                    {"component": "th", "text": "说明"},
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                    {
-                                                        "component": "tbody",
-                                                        "content": cand_rows or [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {
-                                                                        "component": "td",
-                                                                        "props": {"colspan": 6, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "当前无被替换的旧版文件",
-                                                                    }
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                ],
-                                            }
-                                        ],
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                ],
-            },
-            {
-                "component": "VRow",
-                "props": {"class": "mt-2"},
-                "content": [
-                    {
-                        "component": "VCol",
-                        "props": {"cols": 12},
-                        "content": [
-                            {
-                                "component": "VCard",
+                                "component": "VAlert",
                                 "props": {
-                                    "title": f"整包未做种且未入库审计（{ul_grp_cnt} 个资源包 / {fmt_size(ul_bytes)}）",
-                                    "subtitle": f"只读审计（按整包统计，阈值 ≥ {min_mb:g} MB），不参与自动删除；在种包与主文件已入库包内的花絮/样片不在此列。",
+                                    "type": "warning",
+                                    "variant": "tonal",
+                                    "density": "compact",
+                                    "rounded": "lg",
+                                    "text": (
+                                        f"待确认删除：「{armed_name}」。请在 60 秒内点击对应行的「确认删除」执行整包移除；"
+                                        "执行前将实时复核所有下载器（无做种）与媒体库（无视频引用），已硬链的字幕副本不受影响。"
+                                    ),
                                 },
-                                "content": [
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            {
-                                                "component": "VTable",
-                                                "props": {"density": "compact", "hover": True},
-                                                "content": [
-                                                    {
-                                                        "component": "thead",
-                                                        "content": [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {"component": "th", "text": "类型"},
-                                                                    {"component": "th", "text": "资源包目录"},
-                                                                    {"component": "th", "text": "视频构成"},
-                                                                    {"component": "th", "text": "整包占用体积"},
-                                                                    {"component": "th", "text": "最大链接数"},
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                    {
-                                                        "component": "tbody",
-                                                        "content": unlinked_rows or [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {
-                                                                        "component": "td",
-                                                                        "props": {"colspan": 5, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "当前无整包未做种且未入库的资源" if orphan else "未启用只读审计",
-                                                                    }
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                ],
-                                            }
-                                        ],
-                                    }
-                                ],
                             }
                         ],
                     }
                 ],
-            },
-            {
-                "component": "VRow",
-                "props": {"class": "mt-2"},
+            })
+
+        # KPI 卡片行
+        elements.append({
+            "component": "VRow",
+            "props": {"class": "mt-1"},
+            "content": [
+                kpi_card("待清理旧版", f"{ready_cnt} 项", f"{fmt_size(ready_bytes)} · {ready_tors} 个唯一辅种", "error" if ready_cnt else "success"),
+                kpi_card("保护与跳过", f"{wait_cnt + skip_cnt} 项", f"冷却 {wait_cnt} · 安全跳过 {skip_cnt}", "warning" if wait_cnt else "secondary"),
+                kpi_card(
+                    "整包未做种未入库",
+                    fmt_size(ul_bytes) if orphan else "未启用",
+                    f"{ul_grp_cnt} 个资源包 · {ul_files} 个视频" if orphan else "可在配置中开启审计",
+                    "warning" if ul_grp_cnt else "success",
+                ),
+                kpi_card("累计已清理", fmt_size(total_freed), f"{total_files} 个文件 · {total_tors} 个种子", "primary"),
+            ],
+        })
+
+        # 1. 本次扫描候选项（已替换旧版）
+        cands_data = report.get("candidates") or []
+        cand_rows = []
+        for c in cands_data[:100]:
+            label, chip_color = ACTION_META.get(c.get("action", ""), (c.get("action", ""), "default"))
+            ep = f"{c.get('seasons', '')}{c.get('episodes', '')}".strip()
+            title_text = f"{c.get('title', '')}" + (f" {ep}" if ep else "")
+            t_list = c.get("torrents") or []
+            cand_rows.append({
+                "component": "tr",
                 "content": [
                     {
-                        "component": "VCol",
-                        "props": {"cols": 12},
+                        "component": "td",
+                        "props": {"style": "white-space: nowrap;"},
                         "content": [
                             {
-                                "component": "VCard",
-                                "props": {
-                                    "title": f"整包未做种但已入库审计（{lk_grp_cnt} 个资源包 / {fmt_size(lk_bytes)}）",
-                                    "subtitle": f"只读审计（按整包统计，阈值 ≥ {min_mb:g} MB）：主文件已由媒体库硬链引用，同包花絮/样片完整保留，可用于排查可补充辅种的资源。",
-                                },
-                                "content": [
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            {
-                                                "component": "VTable",
-                                                "props": {"density": "compact", "hover": True},
-                                                "content": [
-                                                    {
-                                                        "component": "thead",
-                                                        "content": [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {"component": "th", "text": "资源包目录"},
-                                                                    {"component": "th", "text": "视频构成"},
-                                                                    {"component": "th", "text": "整包体积"},
-                                                                    {"component": "th", "text": "代表文件"},
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                    {
-                                                        "component": "tbody",
-                                                        "content": linked_rows or [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {
-                                                                        "component": "td",
-                                                                        "props": {"colspan": 4, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "当前无整包未做种但已入库的资源" if orphan else "未启用只读审计",
-                                                                    }
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                ],
-                                            }
-                                        ],
-                                    }
-                                ],
+                                "component": "VChip",
+                                "props": {"size": "x-small", "color": chip_color, "variant": "flat", "class": "text-no-wrap"},
+                                "text": label,
                             }
                         ],
-                    }
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "py-2", "style": "word-break: break-word;"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-body-2 font-weight-medium"}, "text": title_text},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": os.path.basename(c.get("old_src", ""))},
+                        ],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 text-no-wrap", "style": "text-align: center;"},
+                        "text": f"{len(t_list)} 个",
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 text-no-wrap", "style": "text-align: right; font-variant-numeric: tabular-nums;"},
+                        "text": fmt_size(c.get("old_size", 0)),
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-caption text-medium-emphasis", "style": "word-break: break-word;"},
+                        "text": c.get("reason", ""),
+                    },
                 ],
-            },
+            })
+
+        cand_body = (
             {
-                "component": "VRow",
-                "props": {"class": "mt-2"},
+                "component": "VTable",
+                "props": {
+                    "density": "comfortable",
+                    "hover": True,
+                    **({"height": "320", "fixed-header": True} if len(cand_rows) > 6 else {}),
+                },
                 "content": [
                     {
-                        "component": "VCol",
-                        "props": {"cols": 12},
+                        "component": "thead",
                         "content": [
                             {
-                                "component": "VCard",
-                                "props": {"title": f"最近清理历史（最多保留 {MAX_HISTORY_RECORDS} 条）"},
+                                "component": "tr",
                                 "content": [
-                                    {
-                                        "component": "VCardText",
-                                        "content": [
-                                            {
-                                                "component": "VTable",
-                                                "props": {"density": "compact", "hover": True},
-                                                "content": [
-                                                    {
-                                                        "component": "thead",
-                                                        "content": [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {"component": "th", "text": "时间"},
-                                                                    {"component": "th", "text": "媒体"},
-                                                                    {"component": "th", "text": "释放体积"},
-                                                                    {"component": "th", "text": "移除种子"},
-                                                                    {"component": "th", "text": "旧源文件"},
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                    {
-                                                        "component": "tbody",
-                                                        "content": hist_rows or [
-                                                            {
-                                                                "component": "tr",
-                                                                "content": [
-                                                                    {
-                                                                        "component": "td",
-                                                                        "props": {"colspan": 5, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "暂无实际清理记录",
-                                                                    }
-                                                                ],
-                                                            }
-                                                        ],
-                                                    },
-                                                ],
-                                            }
-                                        ],
-                                    }
+                                    th("状态", "92px"),
+                                    th("媒体 / 旧源文件"),
+                                    th("辅种", "68px", "center"),
+                                    th("体积", "96px", "right"),
+                                    th("说明", "200px"),
                                 ],
                             }
                         ],
-                    }
+                    },
+                    {"component": "tbody", "content": cand_rows},
                 ],
-            },
-        ]
+            }
+            if cand_rows
+            else empty_box("当前无待清理的已替换旧版文件")
+        )
+        elements.append({
+            "component": "VRow",
+            "props": {"class": "mt-2"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "VCard",
+                            "props": {
+                                "rounded": "lg",
+                                "title": f"本次扫描候选项（{len(cands_data)}）",
+                                "subtitle": "由媒体库覆盖入库触发识别的旧版本；关闭干跑模式后将自动连同全部关联辅种清理。",
+                            },
+                            "content": [{"component": "VCardText", "props": {"class": "pt-1"}, "content": [cand_body]}],
+                        }
+                    ],
+                }
+            ],
+        })
+
+        # 2. 整包未做种且未入库审计（支持两步安全删除）
+        unlinked_data = (orphan.get("unlinked_groups") or [])[:MAX_ORPHAN_GROUPS]
+        unlinked_rows = []
+        for g in unlinked_data:
+            gkey = str(g.get("group") or "")
+            pkg_name, parent_label = split_group_display(gkey)
+            kind = g.get("pkg_kind", "main")
+            rel_label, rel_color = ("含正片包", "warning") if kind == "main" else ("无正片残余", "secondary")
+            disk_sz = int(g.get("disk_bytes", g.get("total_bytes", 0)))
+            non_vid = int(g.get("non_video_bytes", 0))
+            nl_val = int(g.get("max_nlink", 1))
+            sub_parts = [parent_label] if parent_label else []
+            if non_vid >= 10 * 1024 * 1024:
+                sub_parts.append(f"含非视频附属 {fmt_size(non_vid)}")
+            if nl_val > 1:
+                sub_parts.append(f"含其他硬链 (nl={nl_val})")
+
+            main_c = int(g.get("main_file_count", 0))
+            extra_c = int(g.get("extra_file_count", 0))
+            comp_text = f"正片 {main_c} · 附属 {extra_c}" if (main_c or extra_c) else f"{g.get('file_count', 0)} 个视频"
+
+            is_armed = armed_group == gkey
+            if is_armed:
+                action_nodes = [
+                    {
+                        "component": "VBtn",
+                        "props": {"size": "x-small", "color": "error", "variant": "flat", "class": "text-no-wrap"},
+                        "text": "确认删除",
+                        "events": {
+                            "click": {
+                                "api": "plugin/AutoWash/delete_package",
+                                "method": "get",
+                                "params": {"group": gkey},
+                            }
+                        },
+                    },
+                    {
+                        "component": "VBtn",
+                        "props": {"size": "x-small", "variant": "text", "class": "text-no-wrap ms-1"},
+                        "text": "取消",
+                        "events": {
+                            "click": {
+                                "api": "plugin/AutoWash/cancel_delete",
+                                "method": "get",
+                                "params": {},
+                            }
+                        },
+                    },
+                ]
+            else:
+                action_nodes = [
+                    {
+                        "component": "VBtn",
+                        "props": {"size": "x-small", "color": "error", "variant": "tonal", "class": "text-no-wrap"},
+                        "text": "删除整包",
+                        "events": {
+                            "click": {
+                                "api": "plugin/AutoWash/arm_delete",
+                                "method": "get",
+                                "params": {"group": gkey},
+                            }
+                        },
+                    }
+                ]
+
+            unlinked_rows.append({
+                "component": "tr",
+                "content": [
+                    {
+                        "component": "td",
+                        "props": {"style": "white-space: nowrap;"},
+                        "content": [
+                            {
+                                "component": "VChip",
+                                "props": {"size": "x-small", "color": rel_color, "variant": "tonal", "class": "text-no-wrap"},
+                                "text": rel_label,
+                            }
+                        ],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "py-2", "style": "word-break: break-word;"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-body-2 font-weight-medium"}, "text": pkg_name},
+                            *(
+                                [{"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": " · ".join(sub_parts)}]
+                                if sub_parts
+                                else []
+                            ),
+                        ],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 text-no-wrap", "style": "text-align: center;"},
+                        "text": comp_text,
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 font-weight-medium text-no-wrap", "style": "text-align: right; font-variant-numeric: tabular-nums;"},
+                        "text": fmt_size(disk_sz),
+                    },
+                    {
+                        "component": "td",
+                        "props": {"style": "white-space: nowrap; text-align: right;"},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "d-inline-flex align-center justify-end flex-nowrap"},
+                                "content": action_nodes,
+                            }
+                        ],
+                    },
+                ],
+            })
+
+        unlinked_body = (
+            {
+                "component": "VTable",
+                "props": {
+                    "density": "comfortable",
+                    "hover": True,
+                    **({"height": "360", "fixed-header": True} if len(unlinked_rows) > 8 else {}),
+                },
+                "content": [
+                    {
+                        "component": "thead",
+                        "content": [
+                            {
+                                "component": "tr",
+                                "content": [
+                                    th("类型", "96px"),
+                                    th("资源包目录"),
+                                    th("视频构成", "124px", "center"),
+                                    th("整包体积", "96px", "right"),
+                                    th("操作", "132px", "right"),
+                                ],
+                            }
+                        ],
+                    },
+                    {"component": "tbody", "content": unlinked_rows},
+                ],
+            }
+            if unlinked_rows
+            else empty_box("当前无整包未做种且未入库的资源" if orphan else "未启用未做种文件审计")
+        )
+        elements.append({
+            "component": "VRow",
+            "props": {"class": "mt-2"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "VCard",
+                            "props": {
+                                "rounded": "lg",
+                                "title": f"整包未做种且未入库（{ul_grp_cnt} 个资源包 · {fmt_size(ul_bytes)}）",
+                                "subtitle": (
+                                    f"按整包统计（阈值 ≥ {min_mb:g} MB），不参与自动删除；"
+                                    "支持二次确认手动整包删除（执行前实时复核下载器与媒体库）。"
+                                ),
+                            },
+                            "content": [{"component": "VCardText", "props": {"class": "pt-1"}, "content": [unlinked_body]}],
+                        }
+                    ],
+                }
+            ],
+        })
+
+        # 3. 整包未做种但已入库审计（严格只读，去除冗长代表文件列防止挤压）
+        linked_data = (orphan.get("linked_groups") or [])[:MAX_ORPHAN_GROUPS]
+        linked_rows = []
+        for g in linked_data:
+            pkg_name, parent_label = split_group_display(str(g.get("group") or ""))
+            lib_c = int(g.get("library_file_count", g.get("file_count", 0)))
+            ext_c = int(g.get("extra_file_count", 0))
+            cnt_text = f"已入库 {lib_c}" + (f" · 附属 {ext_c}" if ext_c > 0 else "")
+            linked_rows.append({
+                "component": "tr",
+                "content": [
+                    {
+                        "component": "td",
+                        "props": {"class": "py-2", "style": "word-break: break-word;"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-body-2 font-weight-medium"}, "text": pkg_name},
+                            *(
+                                [{"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": parent_label}]
+                                if parent_label
+                                else []
+                            ),
+                        ],
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 text-no-wrap", "style": "text-align: center;"},
+                        "text": cnt_text,
+                    },
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 font-weight-medium text-no-wrap", "style": "text-align: right; font-variant-numeric: tabular-nums;"},
+                        "text": fmt_size(g.get("disk_bytes", g.get("total_bytes", 0))),
+                    },
+                ],
+            })
+
+        linked_body = (
+            {
+                "component": "VTable",
+                "props": {
+                    "density": "comfortable",
+                    "hover": True,
+                    **({"height": "360", "fixed-header": True} if len(linked_rows) > 8 else {}),
+                },
+                "content": [
+                    {
+                        "component": "thead",
+                        "content": [
+                            {
+                                "component": "tr",
+                                "content": [
+                                    th("资源包目录"),
+                                    th("视频构成", "156px", "center"),
+                                    th("整包体积", "108px", "right"),
+                                ],
+                            }
+                        ],
+                    },
+                    {"component": "tbody", "content": linked_rows},
+                ],
+            }
+            if linked_rows
+            else empty_box("当前无整包未做种但已入库的资源" if orphan else "未启用未做种文件审计")
+        )
+        elements.append({
+            "component": "VRow",
+            "props": {"class": "mt-2"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "VCard",
+                            "props": {
+                                "rounded": "lg",
+                                "title": f"整包未做种但已入库（{lk_grp_cnt} 个资源包 · {fmt_size(lk_bytes)}）",
+                                "subtitle": (
+                                    f"只读清单（阈值 ≥ {min_mb:g} MB）：主文件已由媒体库硬链引用，同包花絮/样片完整保留，"
+                                    "可正常播放且不占额外空间，可用于排查可补充辅种的资源。"
+                                ),
+                            },
+                            "content": [{"component": "VCardText", "props": {"class": "pt-1"}, "content": [linked_body]}],
+                        }
+                    ],
+                }
+            ],
+        })
+
+        # 4. 最近清理历史（底部留白避开右下角悬浮设置按钮）
+        hist_rows = []
+        for h in history[:50]:
+            ep = f"{h.get('seasons', '')}{h.get('episodes', '')}".strip()
+            title_text = f"{h.get('title', '')}" + (f" {ep}" if ep else "")
+            hist_rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "props": {"class": "text-caption text-medium-emphasis text-no-wrap"}, "text": h.get("time", "")},
+                    {
+                        "component": "td",
+                        "props": {"class": "py-2", "style": "word-break: break-word;"},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-body-2 font-weight-medium"}, "text": title_text},
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": os.path.basename(h.get("old_src", ""))},
+                        ],
+                    },
+                    {"component": "td", "props": {"class": "text-body-2 text-no-wrap", "style": "text-align: center;"}, "text": f"{h.get('removed_torrents', 0)} 个"},
+                    {
+                        "component": "td",
+                        "props": {"class": "text-body-2 font-weight-medium text-no-wrap", "style": "text-align: right; font-variant-numeric: tabular-nums;"},
+                        "text": fmt_size(h.get("size", 0)),
+                    },
+                ],
+            })
+
+        hist_body = (
+            {
+                "component": "VTable",
+                "props": {
+                    "density": "comfortable",
+                    "hover": True,
+                    **({"height": "300", "fixed-header": True} if len(hist_rows) > 6 else {}),
+                },
+                "content": [
+                    {
+                        "component": "thead",
+                        "content": [
+                            {
+                                "component": "tr",
+                                "content": [
+                                    th("清理时间", "152px"),
+                                    th("资源 / 源路径"),
+                                    th("移除种子", "88px", "center"),
+                                    th("释放体积", "104px", "right"),
+                                ],
+                            }
+                        ],
+                    },
+                    {"component": "tbody", "content": hist_rows},
+                ],
+            }
+            if hist_rows
+            else empty_box("暂无实际清理记录")
+        )
+        elements.append({
+            "component": "VRow",
+            "props": {"class": "mt-2 pb-12"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "VCard",
+                            "props": {"rounded": "lg", "title": f"最近清理历史（最多保留 {MAX_HISTORY_RECORDS} 条）"},
+                            "content": [{"component": "VCardText", "props": {"class": "pt-1"}, "content": [hist_body]}],
+                        }
+                    ],
+                }
+            ],
+        })
+
+        return elements
 
     def _load_history_entries(self) -> List[HistoryEntry]:
         """兼容分页合同与 list_by_date 读取全部成功且具媒体身份的本地整理记录。"""

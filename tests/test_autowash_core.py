@@ -463,6 +463,49 @@ class TestAutoWashCore(unittest.TestCase):
         self.assertEqual(lg["disk_bytes"], 2048 + 1024)
         self.assertTrue(os.path.isfile(dup_copy))  # strictly read-only!
 
+    def test_resolve_and_safe_delete_orphan_package(self) -> None:
+        # Path traversal & allowlist root rejected
+        self.assertIsNone(aw.resolve_group_path("Movie", self.allowed, self.excluded))
+        self.assertIsNone(aw.resolve_group_path("Movie/../Collection", self.allowed, self.excluded))
+        with self.assertRaises(ValueError):
+            aw.safe_delete_orphan_package(self.movie, self.allowed, self.excluded, set(), set())
+
+        # Seeded file rejected
+        p_seed = os.path.join(self.drama, "ActivePkg")
+        sf = self._touch(os.path.join(p_seed, "ep1.mkv"), b"s" * 100)
+        with self.assertRaises(ValueError):
+            aw.safe_delete_orphan_package(p_seed, self.allowed, self.excluded, {_ino(sf)}, set())
+        self.assertTrue(os.path.isdir(p_seed))
+
+        # Library-linked video rejected
+        p_lib = os.path.join(self.drama, "LinkedVidPkg")
+        lf = self._touch(os.path.join(p_lib, "ep1.mkv"), b"l" * 100)
+        with self.assertRaises(ValueError):
+            aw.safe_delete_orphan_package(p_lib, self.allowed, self.excluded, set(), {_ino(lf)})
+        self.assertTrue(os.path.isdir(p_lib))
+
+        # BDMV disc rejected unless allow_disc=True
+        p_disc = os.path.join(self.movie, "DiscPkg")
+        self._touch(os.path.join(p_disc, "BDMV", "STREAM", "00000.m2ts"), b"b" * 100)
+        with self.assertRaises(ValueError):
+            aw.safe_delete_orphan_package(p_disc, self.allowed, self.excluded, set(), set(), allow_disc=False)
+
+        # Residual package with hardlinked .ass subtitle in library -> ALLOWED, library .ass preserved!
+        p_res = os.path.join(self.drama, "ResidualSubPkg")
+        self._touch(os.path.join(p_res, "SPs", "ncop.mkv"), b"n" * 500)
+        src_ass = self._touch(os.path.join(p_res, "01.sc.ass"), b"sub-content")
+        lib_ass = os.path.join(self.lib, "drama", "Show", "01.sc.ass")
+        os.makedirs(os.path.dirname(lib_ass), exist_ok=True)
+        os.link(src_ass, lib_ass)
+
+        resolved = aw.resolve_group_path("Drama/ResidualSubPkg", self.allowed, self.excluded)
+        self.assertEqual(resolved, p_res)
+        cnt, freed = aw.safe_delete_orphan_package(resolved, self.allowed, self.excluded, set(), set())
+        self.assertEqual(cnt, 2)
+        self.assertEqual(freed, 500 + len(b"sub-content"))
+        self.assertFalse(os.path.exists(p_res))
+        self.assertTrue(os.path.isfile(lib_ass))
+
 
 if __name__ == "__main__":
     unittest.main()
