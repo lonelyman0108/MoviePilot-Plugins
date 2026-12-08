@@ -7,7 +7,6 @@
     "icon": "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png",
     "author": "lonelyman0108",
     "level": 1,
-    "release": true,
     "system_version": ">=3.0.0",
     "history": {
       "v1.0.0": "首个 MoviePilot V3 正式版本：支持基于媒体库活跃 inode 的精准旧版识别（免疫群晖 #recycle 硬链）、qBittorrent/Transmission 全量辅种匹配（TR 单次 RPC 批量拉取）、合集大包保护、原盘目录保护、分片/变体隔离、入库缓冲与 H&R 保种冷却、去重通知、干跑预览及详情页报表。"
