@@ -1221,7 +1221,7 @@ class AutoWash(_PluginBase):
     plugin_name = "洗版自动清理"
     plugin_desc = "基于 inode 的全辅种媒体清理工具：自动洗版清理、整包未做种审计与手动删包、Emby/历史记录删除联动。"
     plugin_icon = "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "lonelyman0108"
     author_url = "https://github.com/lonelyman0108"
     plugin_config_prefix = "autowash_"
@@ -2293,9 +2293,9 @@ class AutoWash(_PluginBase):
                                             "density": "compact",
                                             "text": (
                                                 "同步删除联动：在 Emby/Jellyfin 配置 Webhook（"
-                                                "http://<MoviePilot地址>:3002/api/v1/webhook?token=<API_TOKEN>&source=emby"
-                                                "）并勾选项目删除事件（library.deleted）后，删除媒体时将按 inode 联动移除"
-                                                "整理记录、源文件及 qB/TR 全部关联辅种；合集/季包若尚有其他活跃文件将自动保留。"
+                                                "http://<MoviePilot地址>:3002/api/v1/webhook/?token=<API_TOKEN>&source=emby"
+                                                "，注意保留末尾斜杠，Emby 请求格式选择 multipart/form-data）并勾选项目删除事件（library.deleted）后，"
+                                                "删除媒体时将按 inode 联动移除整理记录、源文件及 qB/TR 全部关联辅种；合集/季包若尚有其他活跃文件将自动保留。"
                                             ),
                                         },
                                     }

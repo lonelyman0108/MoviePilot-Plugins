@@ -16,7 +16,7 @@ https://github.com/lonelyman0108/MoviePilot-Plugins
 
 ## 插件列表
 
-### AutoWash（洗版自动清理） `v1.3.0`
+### AutoWash（洗版自动清理） `v1.3.1`
 
 基于 `(st_dev, st_ino)` 的全辅种媒体生命周期清理插件（三大能力各自独立开关、共享唯一白/黑名单与互斥锁）：
 
@@ -42,6 +42,7 @@ https://github.com/lonelyman0108/MoviePilot-Plugins
 
 #### 常见注意事项
 
+- Emby Webhook 地址须保留末尾斜杠：`http://<MoviePilot地址>:3002/api/v1/webhook/?token=<API_TOKEN>&source=<媒体服务器名>`，且请求格式须选用 `multipart/form-data`（MoviePilot V3 从表单 `data` 字段解析 Emby 报文，raw `application/json` 会被忽略），建议仅勾选「媒体库 → 媒体已移除（`library.deleted`）」并关闭消息合并。
 - 若 NAS 开启了 SMB 回收站（如群晖 `#recycle`），删除旧版源文件后，若回收站内仍保留历史硬链接，需定期清空回收站后硬盘可用空间才会释放。
 - 推荐先保持「干跑模式」运行几天，在插件详情页确认候选项无误后再关闭干跑并按常混站点规则设置 H&R 最低保种天数。
 
