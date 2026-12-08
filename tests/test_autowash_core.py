@@ -407,23 +407,29 @@ class TestAutoWashCore(unittest.TestCase):
         picked = aw.select_atomic_groups([c1, c2, c3], max_groups=1)
         self.assertEqual([x.history_id for x in picked], [1, 2])
 
-    def test_orphan_source_audit_readonly_grouping(self) -> None:
-        # 1. Seeded file (excluded from orphan audit)
-        seeded = self._touch(os.path.join(self.movie, "SeededMov", "s.mkv"), b"x" * 2048)
-        # 2. Unseeded + IN library (grouped under Drama/JP/ShowA)
+    def test_orphan_source_audit_package_level_semantics(self) -> None:
+        # 1. Active seeding package containing an unseeded Sample -> ENTIRE package excluded!
+        seeded = self._touch(os.path.join(self.movie, "SeededPack", "main.mkv"), b"x" * 4096)
+        self._touch(os.path.join(self.movie, "SeededPack", "main.Sample.mkv"), b"s" * 2048)
+
+        # 2. Unseeded + IN library package containing Bonus/cm.mkv -> ENTIRE package stays in linked_groups!
         lk_ep = self._touch(os.path.join(self.drama, "JP", "ShowA", "ep01.mkv"), b"y" * 2048)
         lk_lib = os.path.join(self.lib, "drama", "ShowA", "ep01.mkv")
         os.makedirs(os.path.dirname(lk_lib), exist_ok=True)
         os.link(lk_ep, lk_lib)
-        # 3. Unseeded + NOT in library inside same ShowA folder (bonus extra)
-        bonus = self._touch(os.path.join(self.drama, "JP", "ShowA", "Bonus", "cm.mkv"), b"z" * 1024)
-        # 4. Isolated unseeded + NOT in library copy with #recycle hardlink (nlink=2)
+        self._touch(os.path.join(self.drama, "JP", "ShowA", "Bonus", "cm.mkv"), b"z" * 1024)
+
+        # 3. Truly unseeded & unlinked main package (with #recycle hardlink nlink=2)
         dup_copy = self._touch(os.path.join(self.movie, "DupSeries", "S01", "e01.mkv"), b"d" * 4096)
         os.link(dup_copy, os.path.join(self.recycle, "e01.mkv"))
-        # 5. AppleDouble ._ file and tiny file below threshold -> ignored
+
+        # 4. Truly unseeded & unlinked extra-only residual package (SPs + FLAC CDs, no main video)
+        self._touch(os.path.join(self.drama, "ResidualAnime", "SPs", "show [NCOP].mkv"), b"n" * 1024)
+        self._touch(os.path.join(self.drama, "ResidualAnime", "CDs", "ost01.flac"), b"f" * 3072)
+
+        # 5. AppleDouble ._ file, tiny package below threshold, and excluded Collection -> ignored
         self._touch(os.path.join(self.movie, "._hidden.mkv"), b"a" * 4096)
         self._touch(os.path.join(self.movie, "TinySample", "tiny.mkv"), b"t" * 100)
-        # 6. Excluded Collection file -> ignored
         self._touch(os.path.join(self.collection, "bdmv.mkv"), b"c" * 4096)
 
         audit = aw.scan_orphan_source_files(
@@ -433,19 +439,28 @@ class TestAutoWashCore(unittest.TestCase):
             lib_inodes=aw.scan_library_inodes(self.libs),
             min_size_mb=512 / (1024 * 1024),  # 512 bytes threshold
         )
-        self.assertEqual(audit["unlinked_file_count"], 2)
-        self.assertEqual(audit["unlinked_total_bytes"], 4096 + 1024)
+        self.assertEqual(audit["scope"], "package")
+        # Only DupSeries (main) & ResidualAnime (extra_only) appear in unlinked_groups!
         self.assertEqual(audit["unlinked_group_count"], 2)
-        g0, g1 = audit["unlinked_groups"]
-        self.assertEqual(g0["group"], "Movie/DupSeries")
-        self.assertEqual(g0["max_nlink"], 2)
-        self.assertEqual((g0["dir_seeded_count"], g0["dir_library_count"]), (0, 0))
-        self.assertEqual(g1["group"], "Drama/JP/ShowA")
-        self.assertEqual((g1["dir_seeded_count"], g1["dir_library_count"]), (0, 1))
+        g_main, g_extra = audit["unlinked_groups"]
+        self.assertEqual(g_main["group"], "Movie/DupSeries")
+        self.assertEqual(g_main["pkg_kind"], "main")
+        self.assertEqual((g_main["main_file_count"], g_main["extra_file_count"]), (1, 0))
+        self.assertEqual(g_main["max_nlink"], 2)
 
-        self.assertEqual(audit["linked_file_count"], 1)
-        self.assertEqual(audit["linked_total_bytes"], 2048)
-        self.assertEqual(audit["linked_groups"][0]["group"], "Drama/JP/ShowA")
+        self.assertEqual(g_extra["group"], "Drama/ResidualAnime")
+        self.assertEqual(g_extra["pkg_kind"], "extra_only")
+        self.assertEqual((g_extra["main_file_count"], g_extra["extra_file_count"]), (0, 1))
+        self.assertEqual(g_extra["total_bytes"], 1024)
+        self.assertEqual(g_extra["non_video_bytes"], 3072)
+        self.assertEqual(g_extra["disk_bytes"], 4096)
+
+        # ShowA stays intact inside linked_groups (1 library video + 1 bonus extra = 3072 bytes)!
+        self.assertEqual(audit["linked_group_count"], 1)
+        lg = audit["linked_groups"][0]
+        self.assertEqual(lg["group"], "Drama/JP/ShowA")
+        self.assertEqual((lg["library_file_count"], lg["extra_file_count"]), (1, 1))
+        self.assertEqual(lg["disk_bytes"], 2048 + 1024)
         self.assertTrue(os.path.isfile(dup_copy))  # strictly read-only!
 
 

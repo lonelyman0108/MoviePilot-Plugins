@@ -3,12 +3,13 @@
     "name": "洗版自动清理",
     "description": "基于 inode 精确匹配旧版源文件与 qB/TR 全部辅种，自动清理已替换旧版并提供只读未做种文件审计。",
     "labels": "媒体库,文件整理,做种",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "icon": "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png",
     "author": "lonelyman0108",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.1.1": "将只读「未做种文件审计」调整为严格的整包口径：包内任一文件在做种则整包忽略；主文件已入库的资源包连同内部花絮/特典/样片完整归入「未做种但已入库」，不再拆包误报；未入库包进一步区分「含正片包」与「无正片残余」，并统计整包全文件实际磁盘占用（含 CD/音轨/扫图）。",
       "v1.1.0": "新增只读「未做种文件审计」功能与详情页双面板（区分「未做种且未入库」独立空间占用与「未做种但已入库」可补辅种清单），支持按地区子目录分层聚合、最小文件体积阈值配置，并自动忽略 macOS AppleDouble (._*) 隐藏文件。",
       "v1.0.0": "首个 MoviePilot V3 正式版本：支持基于媒体库活跃 inode 的精准旧版识别（免疫群晖 #recycle 硬链）、qBittorrent/Transmission 全量辅种匹配（TR 单次 RPC 批量拉取）、合集大包保护、原盘目录保护、分片/变体隔离、入库缓冲与 H&R 保种冷却、去重通知、干跑预览及详情页报表。"
     }

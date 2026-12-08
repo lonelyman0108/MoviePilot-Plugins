@@ -45,6 +45,20 @@ CATEGORY_BUCKET_DIRS: Set[str] = {
     "华语", "日剧", "韩剧", "欧美", "国产剧", "国漫", "日漫", "外语",
     "华语电影", "外语电影", "动画电影", "纪录片", "综艺",
 }
+EXTRA_DIR_NAMES: Set[str] = {
+    "sp", "sps", "bonus", "extra", "extras", "oped", "opeds",
+    "sample", "samples", "trailer", "trailers", "featurettes",
+    "menu", "menus", "pv", "cm", "cms", "specials", "making",
+    "preview", "previews", "iv", "cd", "cds", "scan", "scans",
+}
+EXTRA_VIDEO_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])("
+    r"sample|trailer|teaser|preview|making|bonus|"
+    r"ncop[\w]*|nced[\w]*|menu\d*|pv\d*|cm\d*|iv|sp\d*|s\d{1,2}b\d{1,2}|"
+    r"预告|花絮|特典|特辑"
+    r")(?:$|[\s._\-\]\)])",
+    re.IGNORECASE,
+)
 MAX_ORPHAN_GROUPS = 50
 
 PART_RE = re.compile(
@@ -233,17 +247,27 @@ def scan_library_inodes(library_roots: List[str]) -> Set[Tuple[int, int]]:
     return inodes
 
 
-def derive_release_group_key(root_dir: str, file_path: str) -> str:
-    """将源文件路径聚合为可读的资源目录键（兼容按地区子目录分层）。"""
+def derive_release_group_key(root_dir: str, file_path: str) -> Tuple[str, str]:
+    """将源文件路径聚合为资源包键与包内相对路径（兼容按地区子目录分层）。"""
     root_name = os.path.basename(os.path.normpath(root_dir)) or root_dir
     rel = os.path.relpath(file_path, root_dir).replace("\\", "/")
     parts = [p for p in rel.split("/") if p and p != "."]
     if len(parts) <= 1:
-        return f"{root_name}/{parts[0]}" if parts else root_name
+        name = parts[0] if parts else ""
+        return (f"{root_name}/{name}" if name else root_name), name
     first = parts[0]
     if (first.upper() in CATEGORY_BUCKET_DIRS or first in CATEGORY_BUCKET_DIRS) and len(parts) >= 3:
-        return f"{root_name}/{first}/{parts[1]}"
-    return f"{root_name}/{first}"
+        return f"{root_name}/{first}/{parts[1]}", "/".join(parts[2:])
+    return f"{root_name}/{first}", "/".join(parts[1:])
+
+
+def is_extra_video(rel_in_pkg: str, filename: str) -> bool:
+    """判断视频文件是否属于花絮、特典、样片或无字 OP/ED 等附属内容。"""
+    parts = [p.lower() for p in rel_in_pkg.replace("\\", "/").split("/")[:-1] if p]
+    if any(p in EXTRA_DIR_NAMES for p in parts):
+        return True
+    stem = os.path.splitext(filename)[0]
+    return bool(EXTRA_VIDEO_RE.search(stem))
 
 
 def scan_orphan_source_files(
@@ -254,14 +278,19 @@ def scan_orphan_source_files(
     min_size_mb: float = 50.0,
     max_groups: int = MAX_ORPHAN_GROUPS,
 ) -> Dict[str, Any]:
-    """只读审计白名单源目录中未在做种的视频文件，区分「未入库」与「已入库」。"""
+    """按「整包」口径只读审计白名单源目录，绝不拆包将花絮/样片单列为未入库。
+
+    分类规则（严格以整个资源包目录为单位）：
+    1. 包内任一文件正在做种（seeded > 0）：视为正常做种中，整包忽略。
+    2. 包内无做种、但主文件已入库（library > 0）：整包归入「未做种但已入库」，
+       包内未入库的花絮/特典/样片随包保留，不计入「未做种且未入库」。
+    3. 整包无做种且无主文件入库（seeded == 0 且 library == 0）：归入「未做种且未入库」，
+       并进一步区分「含正片包 (main)」与「无正片残余 (extra_only)」。
+    """
     min_bytes = max(0, int(float(min_size_mb) * 1024 * 1024))
-    seen_unlinked: Set[Tuple[int, int]] = set()
-    seen_linked: Set[Tuple[int, int]] = set()
-    unlinked_map: Dict[str, List[Tuple[int, int, str]]] = defaultdict(list)
-    linked_map: Dict[str, List[Tuple[int, int, str]]] = defaultdict(list)
-    dir_stats: Dict[str, Tuple[int, int]] = defaultdict(lambda: (0, 0))
-    counted_dir_inodes: Dict[str, Set[Tuple[int, int]]] = defaultdict(set)
+    # 每个资源包的去重文件索引
+    pkg_videos: Dict[str, Dict[Tuple[int, int], Tuple[int, int, str, bool, bool, bool]]] = defaultdict(dict)
+    pkg_others: Dict[str, Dict[Tuple[int, int], int]] = defaultdict(dict)
 
     for src_root in allowed_src_dirs:
         if not os.path.isdir(src_root):
@@ -273,9 +302,7 @@ def scan_orphan_source_files(
                 and not any(is_under(os.path.join(root, d), ex) for ex in exclude_dirs)
             ]
             for name in files:
-                if name.startswith("._"):
-                    continue
-                if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+                if name.startswith("._") or name in SKIP_DIR_NAMES:
                     continue
                 fp = os.path.join(root, name)
                 if not is_safe_src_path(fp, allowed_src_dirs, exclude_dirs):
@@ -285,62 +312,102 @@ def scan_orphan_source_files(
                 except OSError:
                     continue
                 ik = (st.st_dev, st.st_ino)
-                gk = derive_release_group_key(src_root, fp)
-                in_seed = ik in seeded_inodes
-                in_lib = ik in lib_inodes
-
-                if ik not in counted_dir_inodes[gk]:
-                    counted_dir_inodes[gk].add(ik)
-                    prev_s, prev_l = dir_stats[gk]
-                    dir_stats[gk] = (prev_s + (1 if in_seed else 0), prev_l + (1 if in_lib else 0))
-
-                if in_seed or st.st_size < min_bytes:
-                    continue
-                if in_lib:
-                    if ik in seen_linked:
-                        continue
-                    seen_linked.add(ik)
-                    linked_map[gk].append((st.st_size, st.st_nlink, name))
+                gk, rel_in_pkg = derive_release_group_key(src_root, fp)
+                ext = os.path.splitext(name)[1].lower()
+                if ext in VIDEO_EXTS:
+                    if ik not in pkg_videos[gk]:
+                        pkg_videos[gk][ik] = (
+                            st.st_size,
+                            st.st_nlink,
+                            name,
+                            ik in seeded_inodes,
+                            ik in lib_inodes,
+                            is_extra_video(rel_in_pkg, name),
+                        )
                 else:
-                    if ik in seen_unlinked:
-                        continue
-                    seen_unlinked.add(ik)
-                    unlinked_map[gk].append((st.st_size, st.st_nlink, name))
+                    if ik not in pkg_others[gk]:
+                        pkg_others[gk][ik] = st.st_size
 
-    def _summarize(group_map: Dict[str, List[Tuple[int, int, str]]]) -> Tuple[int, int, List[Dict[str, Any]]]:
-        rows: List[Dict[str, Any]] = []
-        tot_files = 0
-        tot_bytes = 0
-        for gk, items in group_map.items():
-            g_bytes = sum(x[0] for x in items)
-            tot_files += len(items)
-            tot_bytes += g_bytes
-            ds, dl = dir_stats.get(gk, (0, 0))
-            largest_name = max(items, key=lambda x: x[0])[2]
-            rows.append({
+    unlinked_rows: List[Dict[str, Any]] = []
+    linked_rows: List[Dict[str, Any]] = []
+    ul_files = ul_bytes = ul_disk_bytes = 0
+    lk_files = lk_bytes = lk_disk_bytes = 0
+
+    for gk, vids in pkg_videos.items():
+        if not vids:
+            continue
+        seeded_cnt = sum(1 for v in vids.values() if v[3])
+        if seeded_cnt > 0:
+            # 整包仍在做种，连同内部花絮/样片一并排除
+            continue
+
+        lib_cnt = sum(1 for v in vids.values() if v[4])
+        video_bytes = sum(v[0] for v in vids.values())
+        other_map = pkg_others.get(gk, {})
+        non_video_bytes = sum(other_map.values())
+        disk_bytes = video_bytes + non_video_bytes
+        if video_bytes < min_bytes and disk_bytes < min_bytes:
+            continue
+
+        max_nl = max(v[1] for v in vids.values())
+        largest_name = max(vids.values(), key=lambda v: v[0])[2]
+
+        if lib_cnt > 0:
+            # 整包已入库但停止做种：保留整包统计（含同包附属视频）
+            extra_unlinked = len(vids) - lib_cnt
+            lk_files += len(vids)
+            lk_bytes += video_bytes
+            lk_disk_bytes += disk_bytes
+            linked_rows.append({
                 "group": gk,
-                "file_count": len(items),
-                "total_bytes": g_bytes,
-                "max_nlink": max(x[1] for x in items),
-                "dir_seeded_count": ds,
-                "dir_library_count": dl,
+                "file_count": len(vids),
+                "library_file_count": lib_cnt,
+                "extra_file_count": extra_unlinked,
+                "total_bytes": video_bytes,
+                "non_video_bytes": non_video_bytes,
+                "disk_bytes": disk_bytes,
+                "max_nlink": max_nl,
                 "sample_file": largest_name,
             })
-        rows.sort(key=lambda r: (-r["total_bytes"], r["group"]))
-        return tot_files, tot_bytes, rows
+        else:
+            # 整包既无做种也无主文件入库
+            main_cnt = sum(1 for v in vids.values() if not v[5])
+            extra_cnt = len(vids) - main_cnt
+            pkg_kind = "main" if main_cnt > 0 else "extra_only"
+            ul_files += len(vids)
+            ul_bytes += video_bytes
+            ul_disk_bytes += disk_bytes
+            unlinked_rows.append({
+                "group": gk,
+                "pkg_kind": pkg_kind,
+                "file_count": len(vids),
+                "main_file_count": main_cnt,
+                "extra_file_count": extra_cnt,
+                "non_video_count": len(other_map),
+                "total_bytes": video_bytes,
+                "non_video_bytes": non_video_bytes,
+                "disk_bytes": disk_bytes,
+                "max_nlink": max_nl,
+                "dir_seeded_count": 0,
+                "dir_library_count": 0,
+                "sample_file": largest_name,
+            })
 
-    ul_files, ul_bytes, ul_rows = _summarize(unlinked_map)
-    lk_files, lk_bytes, lk_rows = _summarize(linked_map)
+    unlinked_rows.sort(key=lambda r: (r["pkg_kind"] != "main", -r["disk_bytes"], r["group"]))
+    linked_rows.sort(key=lambda r: (-r["disk_bytes"], r["group"]))
     return {
+        "scope": "package",
         "min_size_mb": float(min_size_mb),
         "unlinked_file_count": ul_files,
         "unlinked_total_bytes": ul_bytes,
-        "unlinked_group_count": len(ul_rows),
-        "unlinked_groups": ul_rows[:max_groups] if max_groups > 0 else ul_rows,
+        "unlinked_disk_bytes": ul_disk_bytes,
+        "unlinked_group_count": len(unlinked_rows),
+        "unlinked_groups": unlinked_rows[:max_groups] if max_groups > 0 else unlinked_rows,
         "linked_file_count": lk_files,
         "linked_total_bytes": lk_bytes,
-        "linked_group_count": len(lk_rows),
-        "linked_groups": lk_rows[:max_groups] if max_groups > 0 else lk_rows,
+        "linked_disk_bytes": lk_disk_bytes,
+        "linked_group_count": len(linked_rows),
+        "linked_groups": linked_rows[:max_groups] if max_groups > 0 else linked_rows,
     }
 
 
@@ -766,7 +833,7 @@ class AutoWash(_PluginBase):
     plugin_name = "洗版自动清理"
     plugin_desc = "基于 inode 精确匹配旧版源文件与 qB/TR 全部辅种，自动清理已替换旧版并提供只读未做种文件审计。"
     plugin_icon = "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/autowash.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "lonelyman0108"
     author_url = "https://github.com/lonelyman0108"
     plugin_config_prefix = "autowash_"
@@ -1267,10 +1334,10 @@ class AutoWash(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "orphan_min_size_mb",
-                                            "label": "审计最小文件体积 (MB)",
+                                            "label": "审计最小资源包体积 (MB)",
                                             "type": "number",
                                             "placeholder": "50",
-                                            "hint": "忽略小于该阈值的样本与微小文件，0 表示不限",
+                                            "hint": "按整包体积过滤，忽略低于该阈值的目录；0 表示不限",
                                         },
                                     }
                                 ],
@@ -1336,10 +1403,10 @@ class AutoWash(_PluginBase):
         total_tors = int(stats.get("total_torrents", 0))
         orphan = report.get("orphan_audit") or {}
         ul_files = int(orphan.get("unlinked_file_count", 0))
-        ul_bytes = int(orphan.get("unlinked_total_bytes", 0))
+        ul_bytes = int(orphan.get("unlinked_disk_bytes", orphan.get("unlinked_total_bytes", 0)))
         ul_grp_cnt = int(orphan.get("unlinked_group_count", 0))
         lk_files = int(orphan.get("linked_file_count", 0))
-        lk_bytes = int(orphan.get("linked_total_bytes", 0))
+        lk_bytes = int(orphan.get("linked_disk_bytes", orphan.get("linked_total_bytes", 0)))
         lk_grp_cnt = int(orphan.get("linked_group_count", 0))
         min_mb = orphan.get("min_size_mb", self._orphan_min_size_mb)
 
@@ -1418,20 +1485,21 @@ class AutoWash(_PluginBase):
 
         unlinked_rows = []
         for g in (orphan.get("unlinked_groups") or [])[:MAX_ORPHAN_GROUPS]:
-            ds = int(g.get("dir_seeded_count", 0))
-            dl = int(g.get("dir_library_count", 0))
-            if ds == 0 and dl == 0:
-                rel_label, rel_color = "独立孤立目录", "warning"
+            kind = g.get("pkg_kind", "main")
+            if kind == "main":
+                rel_label, rel_color = "含正片包", "warning"
             else:
-                rel_label, rel_color = f"同目录 {ds} 做种 / {dl} 入库", "secondary"
+                rel_label, rel_color = "无正片残余", "secondary"
+            disk_sz = int(g.get("disk_bytes", g.get("total_bytes", 0)))
+            non_vid = int(g.get("non_video_bytes", 0))
+            size_text = fmt_size(disk_sz) + (f" (含附属 {fmt_size(non_vid)})" if non_vid >= 10 * 1024 * 1024 else "")
+            main_c = int(g.get("main_file_count", 0))
+            extra_c = int(g.get("extra_file_count", 0))
+            comp_text = f"正片 {main_c} / 附属 {extra_c}" if (main_c or extra_c) else f"{g.get('file_count', 0)} 个视频"
             nl_val = int(g.get("max_nlink", 1))
             unlinked_rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "text": g.get("group", "")},
-                    {"component": "td", "text": f"{g.get('file_count', 0)} 个"},
-                    {"component": "td", "text": fmt_size(g.get("total_bytes", 0))},
-                    {"component": "td", "text": str(nl_val) + (" (含其他硬链)" if nl_val > 1 else "")},
                     {
                         "component": "td",
                         "content": [
@@ -1442,17 +1510,24 @@ class AutoWash(_PluginBase):
                             }
                         ],
                     },
+                    {"component": "td", "text": g.get("group", "")},
+                    {"component": "td", "text": comp_text},
+                    {"component": "td", "text": size_text},
+                    {"component": "td", "text": str(nl_val) + (" (含其他硬链)" if nl_val > 1 else "")},
                 ],
             })
 
         linked_rows = []
         for g in (orphan.get("linked_groups") or [])[:MAX_ORPHAN_GROUPS]:
+            lib_c = int(g.get("library_file_count", g.get("file_count", 0)))
+            ext_c = int(g.get("extra_file_count", 0))
+            cnt_text = f"已入库 {lib_c}" + (f" + 附属 {ext_c}" if ext_c > 0 else "")
             linked_rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": g.get("group", "")},
-                    {"component": "td", "text": f"{g.get('file_count', 0)} 个"},
-                    {"component": "td", "text": fmt_size(g.get("total_bytes", 0))},
+                    {"component": "td", "text": cnt_text},
+                    {"component": "td", "text": fmt_size(g.get("disk_bytes", g.get("total_bytes", 0)))},
                     {"component": "td", "text": g.get("sample_file", "")},
                 ],
             })
@@ -1483,10 +1558,10 @@ class AutoWash(_PluginBase):
                     kpi_card("待清理旧版", f"{ready_cnt} 项", f"{fmt_size(ready_bytes)} / {ready_tors} 个唯一辅种", "error" if ready_cnt else "success"),
                     kpi_card("保护与跳过", f"{wait_cnt + skip_cnt} 项", f"冷却 {wait_cnt} / 安全跳过 {skip_cnt}", "warning" if wait_cnt else "secondary"),
                     kpi_card(
-                        "未做种且未入库",
+                        "整包未做种未入库",
                         fmt_size(ul_bytes) if orphan else "未启用",
-                        f"{ul_files} 个文件 / {ul_grp_cnt} 组（只读审计）" if orphan else "可在配置中开启只读审计",
-                        "warning" if ul_files else "success",
+                        f"{ul_grp_cnt} 个资源包 / {ul_files} 个视频（只读）" if orphan else "可在配置中开启只读审计",
+                        "warning" if ul_grp_cnt else "success",
                     ),
                     kpi_card("累计已清理", fmt_size(total_freed), f"{total_files} 个文件 / {total_tors} 个种子", "primary"),
                 ],
@@ -1562,8 +1637,8 @@ class AutoWash(_PluginBase):
                             {
                                 "component": "VCard",
                                 "props": {
-                                    "title": f"未做种且未入库审计（{ul_grp_cnt} 组 / {ul_files} 个文件 / {fmt_size(ul_bytes)}）",
-                                    "subtitle": f"只读审计（阈值 ≥ {min_mb:g} MB），不参与自动删除；若为确认冗余的独立目录，可人工清理以释放磁盘空间。",
+                                    "title": f"整包未做种且未入库审计（{ul_grp_cnt} 个资源包 / {fmt_size(ul_bytes)}）",
+                                    "subtitle": f"只读审计（按整包统计，阈值 ≥ {min_mb:g} MB），不参与自动删除；在种包与主文件已入库包内的花絮/样片不在此列。",
                                 },
                                 "content": [
                                     {
@@ -1579,11 +1654,11 @@ class AutoWash(_PluginBase):
                                                             {
                                                                 "component": "tr",
                                                                 "content": [
-                                                                    {"component": "th", "text": "资源目录"},
-                                                                    {"component": "th", "text": "文件数"},
-                                                                    {"component": "th", "text": "占用体积"},
+                                                                    {"component": "th", "text": "类型"},
+                                                                    {"component": "th", "text": "资源包目录"},
+                                                                    {"component": "th", "text": "视频构成"},
+                                                                    {"component": "th", "text": "整包占用体积"},
                                                                     {"component": "th", "text": "最大链接数"},
-                                                                    {"component": "th", "text": "目录关联状态"},
                                                                 ],
                                                             }
                                                         ],
@@ -1597,7 +1672,7 @@ class AutoWash(_PluginBase):
                                                                     {
                                                                         "component": "td",
                                                                         "props": {"colspan": 5, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "当前无符合条件的未做种且未入库文件" if orphan else "未启用只读审计",
+                                                                        "text": "当前无整包未做种且未入库的资源" if orphan else "未启用只读审计",
                                                                     }
                                                                 ],
                                                             }
@@ -1624,8 +1699,8 @@ class AutoWash(_PluginBase):
                             {
                                 "component": "VCard",
                                 "props": {
-                                    "title": f"未做种但已入库审计（{lk_grp_cnt} 组 / {lk_files} 个文件 / {fmt_size(lk_bytes)}）",
-                                    "subtitle": f"只读审计（阈值 ≥ {min_mb:g} MB）：仍由媒体库硬链引用，可正常播放且不占额外空间，可用于排查可补充辅种的资源。",
+                                    "title": f"整包未做种但已入库审计（{lk_grp_cnt} 个资源包 / {fmt_size(lk_bytes)}）",
+                                    "subtitle": f"只读审计（按整包统计，阈值 ≥ {min_mb:g} MB）：主文件已由媒体库硬链引用，同包花絮/样片完整保留，可用于排查可补充辅种的资源。",
                                 },
                                 "content": [
                                     {
@@ -1641,9 +1716,9 @@ class AutoWash(_PluginBase):
                                                             {
                                                                 "component": "tr",
                                                                 "content": [
-                                                                    {"component": "th", "text": "资源目录"},
-                                                                    {"component": "th", "text": "文件数"},
-                                                                    {"component": "th", "text": "媒体体积"},
+                                                                    {"component": "th", "text": "资源包目录"},
+                                                                    {"component": "th", "text": "视频构成"},
+                                                                    {"component": "th", "text": "整包体积"},
                                                                     {"component": "th", "text": "代表文件"},
                                                                 ],
                                                             }
@@ -1658,7 +1733,7 @@ class AutoWash(_PluginBase):
                                                                     {
                                                                         "component": "td",
                                                                         "props": {"colspan": 4, "class": "text-center text-medium-emphasis py-4"},
-                                                                        "text": "当前无符合条件的未做种但已入库文件" if orphan else "未启用只读审计",
+                                                                        "text": "当前无整包未做种但已入库的资源" if orphan else "未启用只读审计",
                                                                     }
                                                                 ],
                                                             }
@@ -2153,13 +2228,11 @@ class AutoWash(_PluginBase):
                 min_size_mb=self._orphan_min_size_mb,
             )
             logger.info(
-                "AutoWash：未做种只读审计完成 | 未入库=%d (%s, %d 组) | 已入库=%d (%s, %d 组) | 阈值>=%gMB",
-                orphan_report["unlinked_file_count"],
-                fmt_size(orphan_report["unlinked_total_bytes"]),
+                "AutoWash：整包未做种只读审计完成 | 未入库=%d 包 (%s) | 已入库=%d 包 (%s) | 阈值>=%gMB",
                 orphan_report["unlinked_group_count"],
-                orphan_report["linked_file_count"],
-                fmt_size(orphan_report["linked_total_bytes"]),
+                fmt_size(orphan_report["unlinked_disk_bytes"]),
                 orphan_report["linked_group_count"],
+                fmt_size(orphan_report["linked_disk_bytes"]),
                 self._orphan_min_size_mb,
             )
 
