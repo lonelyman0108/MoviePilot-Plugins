@@ -50,15 +50,19 @@ VARIANT_RE = re.compile(
     r")(?:$|[\s._\-\]\)])",
     re.IGNORECASE,
 )
-SUSPECT_EXTRA_RE = re.compile(
+SUSPECT_EXTRA_FILENAME_RE = re.compile(
     r"(?:"
-    r"\.(?:plus|pure|extra|highlight)\.|"
-    r"(?:^|[\s._\-])(?:Plus|Pure|Extra|Highlight|Special)(?=\s+-|\.)|"
-    r"(?:纯享|花絮|加更|番外|未播|彩蛋|幕后特辑|WEB予告|ビジュアルコメンタリー|メイキング)|"
-    r"(?:Events&Making|Orchestra[\s._-]?Concert|/OPEDs/|Ura\.Jieshonhausu)"
+    r"\.(?:plus|pure|highlight)\.|"
+    r"(?:^|[\s._\-])(?:Plus|Pure|Highlight|Special)(?=\s+-|\.)|"
+    r"(?:纯享|花絮|加更|番外|未播|彩蛋|幕后特辑|WEB予告|ビジュアルコメンタリー|メイキング|Ura\.Jieshonhausu)"
     r")",
     re.IGNORECASE,
 )
+SUSPECT_DOT_EXTRA_RE = re.compile(r"(?:\.extra\.|(?:^|[\s._\-])Extra(?=\s+-|\.))", re.IGNORECASE)
+SUSPECT_EXTRA_SUBDIR_NAMES: Set[str] = {
+    "events&making", "opeds", "orchestra concert", "special disc",
+    "bonus", "sps", "specials", "making", "pv", "cm", "menu",
+}
 
 RES_RANK: Dict[str, int] = {
     "2160p": 400,
@@ -385,6 +389,8 @@ def scan_tv_library(
 
                 season_eps: List[int] = []
                 ep_file_records: List[Tuple[int, str, str, str]] = []
+                dot_extra_candidates: List[Tuple[str, str, str]] = []
+                season_regular_count = 0
                 grouped_files: Dict[Tuple[str, str], List[DuplicateFileItem]] = defaultdict(list)
 
                 for fn in entries:
@@ -439,10 +445,12 @@ def scan_tv_library(
                             season_eps.append(e1)
                         ep_file_records.append((e1, fn, norm_fp, src_path))
 
-                    # 检查非特别篇中混入疑似衍生垃圾（花絮/纯享/加更/预告/特典）
+                    # 检查非特别篇中混入疑似衍生垃圾（仅检查目标/源文件名与明确特典子目录，避免父合集目录名误报）
                     if not is_special:
-                        check_target = f"{fn} {src_path}"
-                        if SUSPECT_EXTRA_RE.search(check_target):
+                        season_regular_count += 1
+                        src_base = os.path.basename(src_path) if src_path else ""
+                        src_parent_name = os.path.basename(os.path.dirname(src_path)).lower() if src_path else ""
+                        if SUSPECT_EXTRA_FILENAME_RE.search(fn) or (src_base and SUSPECT_EXTRA_FILENAME_RE.search(src_base)):
                             abnormals.append(AbnormalEpisodeItem(
                                 show=show,
                                 season=season,
@@ -451,6 +459,17 @@ def scan_tv_library(
                                 reason="疑似衍生/花絮/加更混入正片",
                                 src=src_path,
                             ))
+                        elif src_parent_name in SUSPECT_EXTRA_SUBDIR_NAMES:
+                            abnormals.append(AbnormalEpisodeItem(
+                                show=show,
+                                season=season,
+                                filename=fn,
+                                path=norm_fp,
+                                reason=f"源文件位于特典子目录 ({src_parent_name})",
+                                src=src_path,
+                            ))
+                        elif src_base and SUSPECT_DOT_EXTRA_RE.search(src_base):
+                            dot_extra_candidates.append((fn, norm_fp, src_path))
 
                     # 按 (SxxExx, part_key) 聚合检查同集多文件
                     ep_key = f"S{s_num:02d}E{e1:02d}" + (f"-E{e2:02d}" if m.group(3) and e2 >= e1 else "")
@@ -462,6 +481,18 @@ def scan_tv_library(
                         res_rank=resolution_rank(fn),
                         src=src_path,
                     ))
+
+                # 仅当 .Extra. 并非整季独立衍生剧（即非全部集数均带 .Extra. 且 >=3 集）时告警
+                if dot_extra_candidates and not (season_regular_count >= 3 and len(dot_extra_candidates) == season_regular_count):
+                    for fn, norm_fp, src_path in dot_extra_candidates:
+                        abnormals.append(AbnormalEpisodeItem(
+                            show=show,
+                            season=season,
+                            filename=fn,
+                            path=norm_fp,
+                            reason="疑似衍生/花絮/加更混入正片",
+                            src=src_path,
+                        ))
 
                 # 检测单季异常大集数（CRC32 假集数）
                 outliers = detect_outlier_episodes(
@@ -798,7 +829,7 @@ class LibraryGuard(_PluginBase):
     plugin_name = "媒体库巡检卫士"
     plugin_desc = "定期巡检剧集缺集、异常集数、同集多文件、整理卡死与 Emby 重复条目，并支持幽灵历史、已齐集订阅与媒体库重复硬链接的确定性安全清理（绝不触碰源目录与做种）。"
     plugin_icon = "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/libraryguard.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "lonelyman0108"
     author_url = "https://github.com/lonelyman0108"
     plugin_config_prefix = "libraryguard_"

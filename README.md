@@ -48,7 +48,7 @@ https://github.com/lonelyman0108/MoviePilot-Plugins
 
 ---
 
-### LibraryGuard（媒体库巡检卫士） `v1.0.0`
+### LibraryGuard（媒体库巡检卫士） `v1.0.1`
 
 与 AutoWash 互补的媒体库完整性巡检与确定性安全清理插件（**绝不触碰下载源目录与 qB/TR 做种任务**）：
 

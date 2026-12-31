@@ -374,6 +374,38 @@ class TestLibraryGuardCore(unittest.TestCase):
         self.assertIsInstance(page, list)
         self.assertGreater(len(page), 2)
 
+    def test_extra_detection_avoids_parent_pack_and_standalone_spinoff_false_positives(self) -> None:
+        # 1. Parent pack dir name contains "幕后特辑" must NOT flag normal episodes
+        show_pack = os.path.join(self.tv_lib, "PackShow (2019)", "Season 1")
+        p1 = self._touch(os.path.join(show_pack, "PackShow - S01E01 - 1080p.mkv"))
+        p2 = self._touch(os.path.join(show_pack, "PackShow - S01E02 - 1080p.mkv"))
+
+        # 2. Standalone spinoff where 100% of >=3 episodes have .Extra. in src basename must NOT flag
+        spinoff = os.path.join(self.tv_lib, "Spinoff (2019)", "Season 1")
+        sp_files = [self._touch(os.path.join(spinoff, f"Spinoff - S01E{i:02d}.mkv")) for i in range(1, 5)]
+
+        # 3. Single mixed-in .Extra. episode alongside normal episodes MUST still be flagged
+        mixed = os.path.join(self.tv_lib, "MixedShow (2024)", "Season 1")
+        m1 = self._touch(os.path.join(mixed, "MixedShow - S01E01.mkv"))
+        m2 = self._touch(os.path.join(mixed, "MixedShow - S01E02.mkv"))
+        m3 = self._touch(os.path.join(mixed, "MixedShow - S01E03.mkv"))
+
+        dest_to_src = {
+            p1: "/downloads/media/Drama/PackShow.全10集+幕后特辑/PackShow.EP01.mkv",
+            p2: "/downloads/media/Drama/PackShow.全10集+幕后特辑/PackShow.EP02.mkv",
+            **{f: f"/downloads/media/Drama/Main/Extra/Main.Extra.S01E{idx:02d}.mkv" for idx, f in enumerate(sp_files, 1)},
+            m1: "/downloads/media/Drama/MixedShow/MixedShow.S01E01.mkv",
+            m2: "/downloads/media/Drama/MixedShow/MixedShow.S01E02.Extra.mkv",
+            m3: "/downloads/media/Drama/MixedShow/MixedShow.S01E03.mkv",
+        }
+        _, abnormals, _, _, _ = lg.scan_tv_library(
+            tv_roots=[self.tv_lib],
+            exclude_dirs=[self.collection],
+            dest_to_src=dest_to_src,
+        )
+        flagged = [(a.show, a.filename) for a in abnormals]
+        self.assertEqual(flagged, [("MixedShow (2024)", "MixedShow - S01E02.mkv")])
+
 
 if __name__ == "__main__":
     unittest.main()
