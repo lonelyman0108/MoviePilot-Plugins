@@ -16,5 +16,18 @@
       "v1.1.0": "新增只读「未做种文件审计」功能与详情页双面板（区分「未做种且未入库」独立空间占用与「未做种但已入库」可补辅种清单），支持按地区子目录分层聚合、最小文件体积阈值配置，并自动忽略 macOS AppleDouble (._*) 隐藏文件。",
       "v1.0.0": "首个 MoviePilot V3 正式版本：支持基于媒体库活跃 inode 的精准旧版识别（免疫群晖 #recycle 硬链）、qBittorrent/Transmission 全量辅种匹配（TR 单次 RPC 批量拉取）、合集大包保护、原盘目录保护、分片/变体隔离、入库缓冲与 H&R 保种冷却、去重通知、干跑预览及详情页报表。"
     }
+  },
+  "LibraryGuard": {
+    "name": "媒体库巡检卫士",
+    "description": "定期巡检剧集缺集、异常集数、同集多文件、整理卡死与 Emby 重复条目，并支持幽灵历史、已齐集订阅与媒体库重复硬链接的确定性安全清理（绝不触碰源目录与做种）。",
+    "labels": "媒体库,文件整理,订阅",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/lonelyman0108/MoviePilot-Plugins/main/icons/libraryguard.png",
+    "author": "lonelyman0108",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首个 MoviePilot V3 正式版本：支持 6 维只读健康巡检（剧集缺集断号、CRC32 异常大集号与衍生垃圾混入、同季同集多文件、整理失败与队列滞留、幽灵整理历史与已齐集空跑订阅、Emby/Jellyfin 无 TMDB 及重复海报），支持默认干跑与 3 项独立开关的确定性安全自动清理（含挂载点掉盘保护、分片/变体隔离、排除目录保护、清理后自动刷新媒体库）、指纹去重通知及详情页可视化报表。"
+    }
   }
 }
